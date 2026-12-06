@@ -1,0 +1,958 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edge Anonymizer — Live Demo Dashboard</title>
+<style>
+  :root {
+    --bg: #080c14;
+    --surface: #0f1623;
+    --surface-2: #151e2f;
+    --border: #1e293b;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --cyan: #22d3ee;
+    --emerald: #10b981;
+    --amber: #f59e0b;
+    --rose: #f43f5e;
+    --violet: #a78bfa;
+    --mono: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    padding: 16px 20px 24px;
+    background: radial-gradient(circle at top right, #0e1a2e 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: var(--sans);
+    min-height: 100vh;
+  }
+
+  .header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .brand {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .brand h1 {
+    margin: 0;
+    font-size: 18px;
+    letter-spacing: 0.08em;
+    font-weight: 700;
+    color: #f8fafc;
+  }
+
+  .brand .sub {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    letter-spacing: 0.04em;
+  }
+
+  .badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 11px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+
+  .dot.ok { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+  .dot.warn { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+  .dot.err { background: var(--rose); box-shadow: 0 0 8px var(--rose); }
+
+  .compliance-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 12px 0 14px;
+  }
+
+  .proof {
+    padding: 3px 9px;
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: #cbd5e1;
+    background: rgba(16, 185, 129, 0.08);
+    border: 1px solid rgba(16, 185, 129, 0.28);
+  }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(140px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+
+  @media (max-width: 1100px) {
+    .kpi-grid { grid-template-columns: repeat(3, 1fr); }
+  }
+
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .kpi-label {
+    font-size: 10px;
+    font-family: var(--mono);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .kpi-value {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 22px;
+    font-weight: 700;
+    color: #f8fafc;
+    line-height: 1.15;
+  }
+
+  .kpi-value.good { color: var(--emerald); }
+  .kpi-value.warn { color: var(--amber); }
+  .kpi-value.bad { color: var(--rose); }
+  .kpi-value.cyan { color: var(--cyan); }
+
+  .kpi-sub {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .split-main {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+    margin-bottom: 14px;
+  }
+
+  @media (max-width: 1024px) {
+    .split-main { grid-template-columns: 1fr; }
+  }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .panel-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 14px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .panel-title {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: #f1f5f9;
+  }
+
+  .panel-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .btn, .toggle {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+    text-decoration: none;
+  }
+
+  .btn:hover, .toggle:hover { color: var(--text); border-color: #334155; }
+  .toggle.active {
+    color: var(--cyan);
+    border-color: rgba(34, 211, 238, 0.45);
+    background: rgba(34, 211, 238, 0.1);
+  }
+
+  .viewport {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #05080f;
+  }
+
+  video, canvas#poseCanvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    object-fit: contain;
+  }
+
+  .overlay-tag {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: rgba(8, 12, 20, 0.78);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    color: #f8fafc;
+    pointer-events: none;
+  }
+
+  .overlay-status {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+    background: rgba(5, 8, 15, 0.72);
+    pointer-events: none;
+  }
+
+  .overlay-status.hidden { display: none; }
+
+  .split-bottom {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 14px;
+  }
+
+  @media (max-width: 1024px) {
+    .split-bottom { grid-template-columns: 1fr; }
+  }
+
+  .chart-wrap {
+    padding: 10px 12px 12px;
+    height: 220px;
+    position: relative;
+  }
+
+  canvas#latencyChart {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .json-box {
+    margin: 0;
+    padding: 10px 14px;
+    height: 220px;
+    overflow: auto;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.45;
+    color: #cbd5e1;
+    background: #060911;
+    white-space: pre;
+  }
+
+  .j-key { color: #38bdf8; }
+  .j-num { color: #34d399; }
+  .j-str { color: #fbbf24; }
+  .subject-chip {
+    display: inline-block;
+    padding: 1px 6px;
+    margin-right: 4px;
+    border-radius: 4px;
+    background: rgba(34, 211, 238, 0.14);
+    border: 1px solid rgba(34, 211, 238, 0.4);
+    color: var(--cyan);
+    font-size: 10px;
+  }
+</style>
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <h1>EDGE ANONYMIZER // LIVE DEMO</h1>
+      <div class="sub">Jetson Orin NX 16GB (MAXN) • TensorRT 10.7 FP16 • mqtt://{{MQTT_HOST}}:{{MQTT_PORT}} ({{MQTT_TOPIC}})</div>
+    </div>
+    <div class="badges">
+      <span class="pill"><span id="sseDot" class="dot warn"></span><span id="sseLabel">MQTT Connecting...</span></span>
+      <span class="pill"><span id="rtcDot" class="dot warn"></span><span id="rtcLabel">WebRTC Connecting...</span></span>
+      <span class="pill"><span class="dot ok"></span>NVENC On-Demand</span>
+    </div>
+  </header>
+
+  <section class="compliance-strip">
+    <span class="proof">Zero Disk Persistence • /mnt/ramdisk tmpfs</span>
+    <span class="proof">RAM + GPU Zeroized (ZeroizeOnDrop + cudaMemsetAsync)</span>
+    <span class="proof">Fail-Closed ≤ 33 ms Budget</span>
+    <span class="proof">§87 BetrVG • Ephemeral Per-Frame Indices Only</span>
+    <span class="proof">Tailscale-Only Access</span>
+  </section>
+
+  <section class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">Telemetry FPS</div>
+      <div id="kpiFps" class="kpi-value cyan">--.-</div>
+      <div id="kpiFpsSub" class="kpi-sub">Waiting for frames...</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Inference Latency</div>
+      <div id="kpiInfer" class="kpi-value good">-- ms</div>
+      <div class="kpi-sub">YOLOv8n Seg + Pose (FP16)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Pipeline Latency</div>
+      <div id="kpiTotal" class="kpi-value good">-- ms</div>
+      <div id="kpiTotalSub" class="kpi-sub">Budget: 33 ms fail-closed</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Active Subjects</div>
+      <div id="kpiSubjects" class="kpi-value">0</div>
+      <div id="kpiSubjectChips" class="kpi-sub">No subjects in frame</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Anonymized Area</div>
+      <div id="kpiMasked" class="kpi-value">0 px</div>
+      <div id="kpiMaskedSub" class="kpi-sub">0.00% of 1920x1080</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Fail-Closed Drops</div>
+      <div id="kpiDrops" class="kpi-value good">0</div>
+      <div id="kpiFrameId" class="kpi-sub">frame_id: --</div>
+    </div>
+  </section>
+
+  <section class="split-main">
+    <div class="panel">
+      <div class="panel-header">
+        <span class="panel-title">ANONYMIZED STREAM // NVENC H.264 1080p30</span>
+        <div class="panel-controls">
+          <button id="btnRtcRetry" class="btn" type="button">Reconnect</button>
+          <a class="btn" href="http://127.0.0.1:{{WEBRTC_PORT}}/anonymized" target="_blank" rel="noreferrer">WebRTC Tab</a>
+          <a class="btn" href="http://127.0.0.1:{{HLS_PORT}}/anonymized" target="_blank" rel="noreferrer">HLS</a>
+        </div>
+      </div>
+      <div class="viewport">
+        <video id="rtspVideo" autoplay muted playsinline></video>
+        <div id="videoBadge" class="overlay-tag">WebRTC: connecting...</div>
+        <div id="videoOverlay" class="overlay-status">
+          <div id="videoStatusMsg">Negotiating WHEP session with MediaMTX...</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header">
+        <span class="panel-title">KINEMATIC TELEMETRY // PURE MQTT JSON (ZERO VIDEO)</span>
+        <div class="panel-controls">
+          <button id="btnMode" class="toggle active" type="button">Full Body (17)</button>
+          <button id="btnLabels" class="toggle" type="button">Joint Labels</button>
+          <button id="btnAngles" class="toggle active" type="button">Ergonomic Angles</button>
+        </div>
+      </div>
+      <div class="viewport">
+        <canvas id="poseCanvas" width="960" height="540"></canvas>
+        <div id="poseBadge" class="overlay-tag">Subjects: 0 • 30 Hz JSON</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="split-bottom">
+    <div class="panel">
+      <div class="panel-header">
+        <span class="panel-title">LATENCY TIMELINE // LAST 150 FRAMES</span>
+        <div id="chartStats" class="kpi-sub">infer avg: -- ms | total avg: -- ms | p95: -- ms</div>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="latencyChart"></canvas>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header">
+        <span class="panel-title">LIVE MQTT PAYLOAD INSPECTOR (5 Hz VIEW)</span>
+        <div class="panel-controls">
+          <button id="btnSubjectsOnly" class="toggle" type="button">Subjects Only</button>
+          <button id="btnPauseJson" class="toggle" type="button">Pause</button>
+        </div>
+      </div>
+      <pre id="jsonBox" class="json-box">Waiting for MQTT frames from {{MQTT_HOST}}:{{MQTT_PORT}}...</pre>
+    </div>
+  </section>
+
+<script src="http://127.0.0.1:{{WEBRTC_PORT}}/anonymized/reader.js"></script>
+<script>
+(() => {
+  const WEBRTC_PORT = {{WEBRTC_PORT}};
+  const FRAME_PIXELS = 1920 * 1080;
+  const BUDGET_MS = 33;
+  const MAX_HISTORY = 150;
+
+  const SKELETON_EDGES = [
+    [15, 13], [13, 11], [16, 14], [14, 12], [11, 12],
+    [5, 11], [6, 12], [5, 6], [5, 7], [6, 8], [7, 9], [8, 10],
+    [1, 2], [0, 1], [0, 2], [1, 3], [2, 4], [3, 5], [4, 6]
+  ];
+
+  const state = {
+    fullBody: true,
+    showLabels: false,
+    showAngles: true,
+    subjectsOnly: false,
+    pauseJson: false,
+    msgTimestamps: [],
+    history: [],
+    lastFrameId: null,
+    drops: 0,
+    lastJsonUpdate: 0,
+    latestFrame: null,
+  };
+
+  const el = {
+    sseDot: document.getElementById("sseDot"),
+    sseLabel: document.getElementById("sseLabel"),
+    rtcDot: document.getElementById("rtcDot"),
+    rtcLabel: document.getElementById("rtcLabel"),
+    kpiFps: document.getElementById("kpiFps"),
+    kpiFpsSub: document.getElementById("kpiFpsSub"),
+    kpiInfer: document.getElementById("kpiInfer"),
+    kpiTotal: document.getElementById("kpiTotal"),
+    kpiTotalSub: document.getElementById("kpiTotalSub"),
+    kpiSubjects: document.getElementById("kpiSubjects"),
+    kpiSubjectChips: document.getElementById("kpiSubjectChips"),
+    kpiMasked: document.getElementById("kpiMasked"),
+    kpiMaskedSub: document.getElementById("kpiMaskedSub"),
+    kpiDrops: document.getElementById("kpiDrops"),
+    kpiFrameId: document.getElementById("kpiFrameId"),
+    video: document.getElementById("rtspVideo"),
+    videoBadge: document.getElementById("videoBadge"),
+    videoOverlay: document.getElementById("videoOverlay"),
+    videoStatusMsg: document.getElementById("videoStatusMsg"),
+    poseCanvas: document.getElementById("poseCanvas"),
+    poseBadge: document.getElementById("poseBadge"),
+    latencyChart: document.getElementById("latencyChart"),
+    chartStats: document.getElementById("chartStats"),
+    jsonBox: document.getElementById("jsonBox"),
+    btnMode: document.getElementById("btnMode"),
+    btnLabels: document.getElementById("btnLabels"),
+    btnAngles: document.getElementById("btnAngles"),
+    btnSubjectsOnly: document.getElementById("btnSubjectsOnly"),
+    btnPauseJson: document.getElementById("btnPauseJson"),
+    btnRtcRetry: document.getElementById("btnRtcRetry"),
+  };
+
+  el.btnMode.addEventListener("click", () => {
+    state.fullBody = !state.fullBody;
+    el.btnMode.textContent = state.fullBody ? "Full Body (17)" : "Upper Body (11)";
+    el.btnMode.classList.toggle("active", state.fullBody);
+    if (state.latestFrame) drawPoseCanvas(state.latestFrame);
+  });
+
+  el.btnLabels.addEventListener("click", () => {
+    state.showLabels = !state.showLabels;
+    el.btnLabels.classList.toggle("active", state.showLabels);
+    if (state.latestFrame) drawPoseCanvas(state.latestFrame);
+  });
+
+  el.btnAngles.addEventListener("click", () => {
+    state.showAngles = !state.showAngles;
+    el.btnAngles.classList.toggle("active", state.showAngles);
+    if (state.latestFrame) drawPoseCanvas(state.latestFrame);
+  });
+
+  el.btnSubjectsOnly.addEventListener("click", () => {
+    state.subjectsOnly = !state.subjectsOnly;
+    el.btnSubjectsOnly.classList.toggle("active", state.subjectsOnly);
+  });
+
+  el.btnPauseJson.addEventListener("click", () => {
+    state.pauseJson = !state.pauseJson;
+    el.btnPauseJson.textContent = state.pauseJson ? "Resume" : "Pause";
+    el.btnPauseJson.classList.toggle("active", state.pauseJson);
+  });
+
+  function formatPixels(px) {
+    if (px >= 1000000) return (px / 1000000).toFixed(2) + "M px";
+    if (px >= 1000) return (px / 1000).toFixed(1) + "k px";
+    return px + " px";
+  }
+
+  function latencyClass(ms) {
+    if (ms <= 20) return "good";
+    if (ms <= BUDGET_MS) return "warn";
+    return "bad";
+  }
+
+  function kpColor(conf) {
+    if (conf >= 0.75) return "#10b981";
+    if (conf >= 0.45) return "#22d3ee";
+    return "#f59e0b";
+  }
+
+  function angleBetween(a, b, c) {
+    if (!a || !b || !c || a.confidence < 0.35 || b.confidence < 0.35 || c.confidence < 0.35) {
+      return null;
+    }
+    const v1x = a.x - b.x;
+    const v1y = a.y - b.y;
+    const v2x = c.x - b.x;
+    const v2y = c.y - b.y;
+    const m1 = Math.hypot(v1x, v1y);
+    const m2 = Math.hypot(v2x, v2y);
+    if (m1 < 1e-4 || m2 < 1e-4) return null;
+    const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (m1 * m2)));
+    return Math.round((Math.acos(cos) * 180) / Math.PI);
+  }
+
+  function computeErgonomics(kps) {
+    const out = [];
+    const lElbow = angleBetween(kps[5], kps[7], kps[9]);
+    const rElbow = angleBetween(kps[6], kps[8], kps[10]);
+    const lSh = angleBetween(kps[11], kps[5], kps[7]);
+    const rSh = angleBetween(kps[12], kps[6], kps[8]);
+    if (lElbow !== null) out.push({ label: "L Elbow", deg: lElbow, pt: kps[7] });
+    if (rElbow !== null) out.push({ label: "R Elbow", deg: rElbow, pt: kps[8] });
+    if (lSh !== null) out.push({ label: "L Shoulder", deg: lSh, pt: kps[5] });
+    if (rSh !== null) out.push({ label: "R Shoulder", deg: rSh, pt: kps[6] });
+
+    if (kps[5] && kps[6] && kps[11] && kps[12] &&
+        kps[5].confidence >= 0.35 && kps[6].confidence >= 0.35 &&
+        kps[11].confidence >= 0.35 && kps[12].confidence >= 0.35) {
+      const mxTop = (kps[5].x + kps[6].x) * 0.5;
+      const myTop = (kps[5].y + kps[6].y) * 0.5;
+      const mxBot = (kps[11].x + kps[12].x) * 0.5;
+      const myBot = (kps[11].y + kps[12].y) * 0.5;
+      const dx = mxTop - mxBot;
+      const dy = myBot - myTop;
+      const lean = Math.round(Math.abs((Math.atan2(dx, Math.max(1e-4, dy)) * 180) / Math.PI));
+      out.push({ label: "Torso Lean", deg: lean, pt: { x: mxTop, y: myTop } });
+    }
+    return out;
+  }
+
+  function drawPoseCanvas(frame) {
+    const canvas = el.poseCanvas;
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+
+    ctx.fillStyle = "#05080f";
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle telemetry grid
+    ctx.strokeStyle = "rgba(30, 41, 59, 0.55)";
+    ctx.lineWidth = 1;
+    const step = 60;
+    for (let x = step; x < w; x += step) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, h);
+      ctx.stroke();
+    }
+    for (let y = step; y < h; y += step) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+
+    const subjects = Array.isArray(frame.subjects) ? frame.subjects : [];
+    el.poseBadge.textContent = `Subjects: ${subjects.length} • Mode: ${state.fullBody ? "COCO-17" : "Upper-11"}`;
+
+    if (subjects.length === 0) {
+      ctx.fillStyle = "rgba(148, 163, 184, 0.35)";
+      ctx.font = "600 14px " + getComputedStyle(document.body).getPropertyValue("--mono");
+      ctx.textAlign = "center";
+      ctx.fillText("ZERO-VIDEO TELEMETRY CANVAS • NO SUBJECTS IN FRAME", w / 2, h / 2 - 6);
+      ctx.font = "12px " + getComputedStyle(document.body).getPropertyValue("--mono");
+      ctx.fillText("Listening on mqtt://{{MQTT_HOST}}:{{MQTT_PORT}} ({{MQTT_TOPIC}})", w / 2, h / 2 + 16);
+      ctx.textAlign = "left";
+      return;
+    }
+
+    const angleSummaries = [];
+
+    for (const subj of subjects) {
+      const kps = state.fullBody ? (subj.full_body || []) : (subj.upper_body || []);
+      const maxIdx = state.fullBody ? 17 : 11;
+
+      // Skeleton limbs
+      ctx.lineWidth = 3.5;
+      ctx.lineCap = "round";
+      for (const [a, b] of SKELETON_EDGES) {
+        if (a >= maxIdx || b >= maxIdx) continue;
+        const ka = kps[a];
+        const kb = kps[b];
+        if (!ka || !kb || ka.confidence < 0.25 || kb.confidence < 0.25) continue;
+        const avgConf = (ka.confidence + kb.confidence) * 0.5;
+        ctx.strokeStyle = kpColor(avgConf);
+        ctx.beginPath();
+        ctx.moveTo(ka.x * w, ka.y * h);
+        ctx.lineTo(kb.x * w, kb.y * h);
+        ctx.stroke();
+      }
+
+      // Joints
+      let minX = w, minY = h;
+      for (const kp of kps) {
+        if (!kp || kp.confidence < 0.25) continue;
+        const px = kp.x * w;
+        const py = kp.y * h;
+        minX = Math.min(minX, px);
+        minY = Math.min(minY, py);
+
+        ctx.fillStyle = kpColor(kp.confidence);
+        ctx.beginPath();
+        ctx.arc(px, py, 5.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = "#080c14";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        if (state.showLabels) {
+          ctx.fillStyle = "#e2e8f0";
+          ctx.font = "10px monospace";
+          ctx.fillText(kp.name, px + 7, py + 3);
+        }
+      }
+
+      // Ephemeral per-frame badge
+      const bx = Math.max(12, Math.min(w - 150, minX - 10));
+      const by = Math.max(28, minY - 18);
+      const tag = `S${subj.subject_index} • EPHEMERAL`;
+      ctx.fillStyle = "rgba(8, 12, 20, 0.85)";
+      ctx.strokeStyle = "rgba(34, 211, 238, 0.7)";
+      ctx.lineWidth = 1;
+      ctx.fillRect(bx, by - 14, 134, 18);
+      ctx.strokeRect(bx, by - 14, 134, 18);
+      ctx.fillStyle = "#22d3ee";
+      ctx.font = "600 10px monospace";
+      ctx.fillText(tag, bx + 6, by - 2);
+
+      if (state.showAngles && kps.length >= 13) {
+        const erg = computeErgonomics(subj.full_body || kps);
+        for (const item of erg) {
+          const ax = item.pt.x * w + 10;
+          const ay = item.pt.y * h - 6;
+          ctx.fillStyle = "rgba(15, 22, 35, 0.82)";
+          ctx.fillRect(ax - 2, ay - 10, 40, 13);
+          ctx.fillStyle = "#fbbf24";
+          ctx.font = "600 10px monospace";
+          ctx.fillText(`${item.deg}°`, ax, ay);
+        }
+        if (erg.length > 0 && subj.subject_index === 0) {
+          for (const item of erg) {
+            angleSummaries.push(`${item.label}: ${item.deg}°`);
+          }
+        }
+      }
+    }
+
+    if (state.showAngles && angleSummaries.length > 0) {
+      const boxW = Math.min(w - 24, angleSummaries.length * 124 + 16);
+      ctx.fillStyle = "rgba(8, 12, 20, 0.84)";
+      ctx.strokeStyle = "rgba(251, 191, 36, 0.45)";
+      ctx.lineWidth = 1;
+      ctx.fillRect(10, h - 30, boxW, 22);
+      ctx.strokeRect(10, h - 30, boxW, 22);
+      ctx.fillStyle = "#fbbf24";
+      ctx.font = "600 11px monospace";
+      ctx.fillText("S0 " + angleSummaries.join(" | "), 18, h - 15);
+    }
+  }
+
+  function drawLatencyChart() {
+    const canvas = el.latencyChart;
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(300, Math.floor(rect.width * dpr));
+    const h = Math.max(120, Math.floor(rect.height * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, w, h);
+
+    const padL = 38 * dpr, padR = 12 * dpr, padT = 12 * dpr, padB = 22 * dpr;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+
+    const maxVal = Math.max(42, ...state.history.map(p => Math.max(p.total, p.infer)) );
+    const yOf = (val) => padT + plotH - (Math.min(val, maxVal) / maxVal) * plotH;
+
+    // Horizontal grid lines
+    ctx.font = `${10 * dpr}px monospace`;
+    ctx.textAlign = "right";
+    for (const tick of [0, 15, 33, Math.round(maxVal)]) {
+      const y = yOf(tick);
+      ctx.strokeStyle = tick === BUDGET_MS ? "rgba(244, 63, 94, 0.75)" : "rgba(51, 65, 85, 0.45)";
+      ctx.lineWidth = tick === BUDGET_MS ? 1.5 * dpr : 1 * dpr;
+      ctx.setLineDash(tick === BUDGET_MS ? [5 * dpr, 4 * dpr] : []);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(w - padR, y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = tick === BUDGET_MS ? "#fb7185" : "#94a3b8";
+      ctx.fillText(`${tick}`, padL - 6 * dpr, y + 3 * dpr);
+    }
+
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#fb7185";
+    ctx.fillText("33 ms FAIL-CLOSED BUDGET", padL + 8 * dpr, yOf(BUDGET_MS) - 5 * dpr);
+
+    if (state.history.length > 1) {
+      const drawSeries = (key, color) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2 * dpr;
+        ctx.beginPath();
+        state.history.forEach((pt, idx) => {
+          const x = padL + (idx / (MAX_HISTORY - 1)) * plotW;
+          const y = yOf(pt[key]);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      };
+      drawSeries("total", "#10b981");
+      drawSeries("infer", "#22d3ee");
+
+      const infers = state.history.map(p => p.infer);
+      const totals = state.history.map(p => p.total);
+      const sortedTot = [...totals].sort((a, b) => a - b);
+      const avg = (arr) => (arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(1);
+      const p95 = sortedTot[Math.min(sortedTot.length - 1, Math.floor(sortedTot.length * 0.95))];
+      el.chartStats.textContent = `infer avg: ${avg(infers)} ms (cyan) | total avg: ${avg(totals)} ms (green) | p95: ${p95} ms`;
+    }
+  }
+
+  function highlightJson(obj) {
+    const str = JSON.stringify(obj, null, 2);
+    return str
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/"([^"]+)":/g, '<span class="j-key">"$1"</span>:')
+      .replace(/: ("[^"]*")/g, ': <span class="j-str">$1</span>')
+      .replace(/: (-?\d+(?:\.\d+)?)/g, ': <span class="j-num">$1</span>');
+  }
+
+  function onTelemetryFrame(frame) {
+    const now = performance.now();
+    state.latestFrame = frame;
+    state.msgTimestamps.push(now);
+    while (state.msgTimestamps.length > 0 && now - state.msgTimestamps[0] > 1000) {
+      state.msgTimestamps.shift();
+    }
+
+    const fps = state.msgTimestamps.length >= 2
+      ? ((state.msgTimestamps.length - 1) * 1000) / Math.max(1, now - state.msgTimestamps[0])
+      : 0;
+
+    if (state.lastFrameId !== null && frame.frame_id > state.lastFrameId + 1) {
+      state.drops += frame.frame_id - state.lastFrameId - 1;
+    }
+    state.lastFrameId = frame.frame_id;
+
+    const inferMs = Number(frame.infer_ms ?? 0);
+    const totalMs = Number(frame.total_ms ?? 0);
+    const maskedPx = Number(frame.masked_pixels ?? 0);
+    const subjCount = Number(frame.subject_count ?? 0);
+
+    el.sseDot.className = "dot ok";
+    el.sseLabel.textContent = `MQTT ${fps.toFixed(1)} Hz`;
+
+    el.kpiFps.textContent = fps.toFixed(1);
+    el.kpiFpsSub.textContent = fps > 0 ? `interval ${(1000 / fps).toFixed(1)} ms` : "Measuring...";
+
+    el.kpiInfer.textContent = `${inferMs} ms`;
+    el.kpiInfer.className = "kpi-value " + latencyClass(inferMs);
+
+    el.kpiTotal.textContent = `${totalMs} ms`;
+    el.kpiTotal.className = "kpi-value " + latencyClass(totalMs);
+    el.kpiTotalSub.textContent = `${Math.max(0, BUDGET_MS - totalMs)} ms headroom under 33 ms`;
+
+    el.kpiSubjects.textContent = String(subjCount);
+    el.kpiSubjects.className = "kpi-value " + (subjCount > 0 ? "cyan" : "");
+    if (subjCount > 0 && Array.isArray(frame.subjects)) {
+      el.kpiSubjectChips.innerHTML = frame.subjects
+        .map(s => `<span class="subject-chip">S${s.subject_index}</span>`)
+        .join("");
+    } else {
+      el.kpiSubjectChips.textContent = "No subjects in frame";
+    }
+
+    el.kpiMasked.textContent = formatPixels(maskedPx);
+    el.kpiMaskedSub.textContent = `${((maskedPx / FRAME_PIXELS) * 100).toFixed(2)}% of 1920x1080`;
+
+    el.kpiDrops.textContent = String(state.drops);
+    el.kpiDrops.className = "kpi-value " + (state.drops === 0 ? "good" : "warn");
+    el.kpiFrameId.textContent = `frame_id: ${frame.frame_id}`;
+
+    state.history.push({ infer: inferMs, total: totalMs });
+    if (state.history.length > MAX_HISTORY) state.history.shift();
+
+    drawPoseCanvas(frame);
+    drawLatencyChart();
+
+    if (!state.pauseJson && now - state.lastJsonUpdate >= 200) {
+      if (!state.subjectsOnly || subjCount > 0) {
+        el.jsonBox.innerHTML = highlightJson(frame);
+        state.lastJsonUpdate = now;
+      }
+    }
+  }
+
+  function startSse() {
+    const es = new EventSource("/events");
+    es.onmessage = (ev) => {
+      try {
+        onTelemetryFrame(JSON.parse(ev.data));
+      } catch (_err) {}
+    };
+    es.onerror = () => {
+      el.sseDot.className = "dot warn";
+      el.sseLabel.textContent = "MQTT Reconnecting...";
+    };
+  }
+
+  // WebRTC WHEP client powered by MediaMTX's local reader.js
+  let activeReader = null;
+  let videoFpsLastFrames = 0;
+  let videoFpsLastTs = performance.now();
+
+  function startWebRtc() {
+    if (activeReader) {
+      try { activeReader.close(); } catch (_) {}
+      activeReader = null;
+    }
+
+    el.rtcDot.className = "dot warn";
+    el.rtcLabel.textContent = "WebRTC Connecting...";
+    el.videoOverlay.classList.remove("hidden");
+    el.videoStatusMsg.textContent = "Negotiating WHEP session with MediaMTX...";
+
+    if (typeof MediaMTXWebRTCReader === "undefined") {
+      el.rtcDot.className = "dot err";
+      el.rtcLabel.textContent = "WebRTC Script Missing";
+      el.videoStatusMsg.textContent = `Could not load MediaMTX reader.js from :${WEBRTC_PORT}`;
+      return;
+    }
+
+    activeReader = new MediaMTXWebRTCReader({
+      url: `http://127.0.0.1:${WEBRTC_PORT}/anonymized/whep`,
+      onError: (err) => {
+        el.rtcDot.className = "dot err";
+        el.rtcLabel.textContent = "WebRTC Reconnecting";
+        el.videoOverlay.classList.remove("hidden");
+        el.videoStatusMsg.textContent = `WebRTC: ${err}`;
+      },
+      onTrack: (ev) => {
+        if (ev.receiver) {
+          if ("playoutDelayHint" in ev.receiver) {
+            ev.receiver.playoutDelayHint = 0;
+          }
+          if ("jitterBufferTarget" in ev.receiver) {
+            ev.receiver.jitterBufferTarget = 0;
+          }
+        }
+        el.video.srcObject = ev.streams[0] || new MediaStream([ev.track]);
+        el.video.play().catch(() => {});
+        el.videoOverlay.classList.add("hidden");
+        el.rtcDot.className = "dot ok";
+        el.rtcLabel.textContent = "WebRTC H.264 Live";
+      },
+    });
+  }
+
+  window.addEventListener("beforeunload", () => {
+    if (activeReader) {
+      try { activeReader.close(); } catch (_) {}
+    }
+  });
+
+  el.btnRtcRetry.addEventListener("click", startWebRtc);
+
+  setInterval(() => {
+    const q = el.video.getVideoPlaybackQuality ? el.video.getVideoPlaybackQuality() : null;
+    const now = performance.now();
+    if (q && el.video.videoWidth > 0) {
+      const dt = (now - videoFpsLastTs) / 1000;
+      const df = q.totalVideoFrames - videoFpsLastFrames;
+      if (dt >= 0.8 && df >= 0) {
+        const vfps = df / dt;
+        el.videoBadge.textContent = `${el.video.videoWidth}x${el.video.videoHeight} • ${vfps.toFixed(1)} FPS • H.264`;
+        videoFpsLastFrames = q.totalVideoFrames;
+        videoFpsLastTs = now;
+      }
+    }
+  }, 1000);
+
+  startSse();
+  startWebRtc();
+  window.addEventListener("resize", drawLatencyChart);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    name: Code Quality & Flake Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v30
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = false
+
+      - name: FlakeHub Nix Cache
+        uses: DeterminateSystems/flakehub-cache-action@v1
+
+      - name: Run pre-commit checks (Alejandra, Gitleaks, Statix, Deadnix, Shellcheck, Ruff)
+        run: nix build .#checks.x86_64-linux.pre-commit-check
+
+      - name: Verify Flake Evaluation
+        run: nix flake check --no-build --all-systems
+
+      - name: Build and test edge-anonymizer (x86_64-linux)
+        run: nix build .#edge-anonymizer --no-link
