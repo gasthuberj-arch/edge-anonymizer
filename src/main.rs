@@ -21,12 +21,13 @@ use gstreamer::prelude::ObjectExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::anonymize::{
-    AnonymizeConfig, AnonymizedFrame, PostprocKind, create_postprocessor, process_frame_with,
+    AnonymizeConfig, AnonymizedFrame, MaskMode, PostprocKind, create_postprocessor,
+    process_frame_with,
 };
 use crate::capture::{CaptureConfig, DecoderKind, SourceKind, start_capture};
 use crate::inference::{BackendKind, create_backend};
 use crate::rtsp::{EncoderKind, RtspConfig, RtspPublisher};
-use crate::telemetry::{TelemetryConfig, TelemetryPublisher};
+use crate::telemetry::{RuntimeControl, TelemetryConfig, TelemetryPublisher};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -87,6 +88,14 @@ struct Cli {
     #[arg(long, default_value_t = 8)]
     mask_dilation_px: u32,
 
+    /// Anonymization mask mode (`all`, `body` for face+body with arms/hands free, or `face` only)
+    #[arg(long, value_enum, default_value_t = MaskMode::All)]
+    mask_mode: MaskMode,
+
+    /// Disable optional 21-point hand landmark inference
+    #[arg(long, default_value_t = false)]
+    no_hands: bool,
+
     /// Fail-closed per-frame inference budget in milliseconds
     #[arg(long, default_value_t = 33)]
     max_inference_ms: u64,
@@ -130,6 +139,10 @@ struct Cli {
     /// Disable RTSP server
     #[arg(long, default_value_t = false)]
     no_rtsp: bool,
+
+    /// Fail and exit if no capture frames arrive for this many seconds (0 disables watchdog)
+    #[arg(long, default_value_t = 10)]
+    capture_timeout_secs: u64,
 
     /// Optional path to write a single anonymized audit frame (PPM P6) for offline verification
     #[arg(long)]
@@ -222,12 +235,20 @@ fn run_check_env(cli: &Cli) -> Result<()> {
         None => println!("ort_dylib=(unset)"),
     }
 
-    for model in ["yolov8n-seg.onnx", "yolov8n-pose.onnx"] {
+    for model in [
+        "yolov8n-seg.onnx",
+        "yolov8n-pose.onnx",
+        "hand_landmarks_detector.onnx",
+    ] {
         let path = cli.models_dir.join(model);
         println!("model.{model}={} exists={}", path.display(), path.exists());
     }
 
-    for engine in ["yolov8n-seg-fp16.engine", "yolov8n-pose-fp16.engine"] {
+    for engine in [
+        "yolov8n-seg-fp16.engine",
+        "yolov8n-pose-fp16.engine",
+        "hand-landmarks-fp16.engine",
+    ] {
         let path = cli.trt_cache_dir.join(engine);
         println!("trt.{engine}={} exists={}", path.display(), path.exists());
     }
@@ -276,19 +297,25 @@ fn main() -> Result<()> {
     })
     .context("Failed to install Ctrl-C / SIGTERM handler")?;
 
+    let enable_hands = !cli.no_hands;
     let mut backend = create_backend(
         cli.backend,
         &cli.models_dir,
         &cli.trt_cache_dir,
         cli.ort_dylib.as_deref(),
+        enable_hands,
     )?;
     let mut postproc = create_postprocessor(cli.postproc, cli.width, cli.height)?;
 
+    let runtime_control = Arc::new(RuntimeControl::new(cli.mask_mode));
+    let control_topic = format!("{}/control", cli.mqtt_topic.trim_end_matches('/'));
     let telemetry = TelemetryPublisher::start(&TelemetryConfig {
         enabled: !cli.no_mqtt,
         host: cli.mqtt_host,
         port: cli.mqtt_port,
         topic: cli.mqtt_topic,
+        control_topic,
+        control: Arc::clone(&runtime_control),
     })?;
 
     let rtsp = RtspPublisher::start(&RtspConfig {
@@ -311,12 +338,14 @@ fn main() -> Result<()> {
         fps: cli.fps,
     })?;
 
-    let anon_cfg = AnonymizeConfig {
+    let mut anon_cfg = AnonymizeConfig {
         mask_dilation_px: cli.mask_dilation_px,
         max_inference_ms: cli.max_inference_ms,
         conf_threshold: cli.conf_threshold,
         iou_threshold: cli.iou_threshold,
         mask_threshold: 0.50,
+        mask_mode: runtime_control.mask_mode(),
+        enable_hands,
     };
 
     let mut audit_written = false;
@@ -329,6 +358,10 @@ fn main() -> Result<()> {
     let mut last_subjects: usize = 0;
     let mut last_masked_pixels: usize = 0;
     let mut last_report = Instant::now();
+    let capture_timeout =
+        (cli.capture_timeout_secs > 0).then(|| Duration::from_secs(cli.capture_timeout_secs));
+    let mut last_frame_at = Instant::now();
+    let mut fatal_error: Option<String> = None;
 
     tracing::info!(
         source = ?cli.source,
@@ -342,8 +375,16 @@ fn main() -> Result<()> {
     );
 
     while !shutdown.load(Ordering::Relaxed) {
+        if let Some(err_msg) = capture_handle.poll_bus_failure() {
+            tracing::error!(error = %err_msg, "Capture pipeline failed; exiting for restart");
+            fatal_error = Some(err_msg);
+            break;
+        }
+
         match frame_rx.recv_timeout(Duration::from_millis(200)) {
             Ok(raw_frame) => {
+                last_frame_at = Instant::now();
+                anon_cfg.mask_mode = runtime_control.mask_mode();
                 if let Some(outcome) = process_frame_with(
                     raw_frame,
                     backend.as_mut(),
@@ -391,9 +432,25 @@ fn main() -> Result<()> {
                     last_report = Instant::now();
                 }
             }
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(timeout) = capture_timeout {
+                    let stalled_for = last_frame_at.elapsed();
+                    if stalled_for >= timeout {
+                        let msg = format!(
+                            "Capture pipeline stalled: no frames received for {:.1}s (threshold: {}s)",
+                            stalled_for.as_secs_f64(),
+                            cli.capture_timeout_secs,
+                        );
+                        tracing::error!("{msg}; exiting for restart");
+                        fatal_error = Some(msg);
+                        break;
+                    }
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => {
-                tracing::info!("Capture channel disconnected; shutting down");
+                let msg = "Capture channel disconnected unexpectedly".to_string();
+                tracing::error!("{msg}; exiting for restart");
+                fatal_error = Some(msg);
                 break;
             }
         }
@@ -407,6 +464,10 @@ fn main() -> Result<()> {
     capture_handle.stop();
     drop(rtsp);
     drop(telemetry);
+
+    if let Some(err_msg) = fatal_error {
+        anyhow::bail!("{err_msg}");
+    }
 
     Ok(())
 }

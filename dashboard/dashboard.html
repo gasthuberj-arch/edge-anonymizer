@@ -335,6 +335,7 @@
     <div class="badges">
       <span class="pill"><span id="sseDot" class="dot warn"></span><span id="sseLabel">MQTT Connecting...</span></span>
       <span class="pill"><span id="rtcDot" class="dot warn"></span><span id="rtcLabel">WebRTC Connecting...</span></span>
+      <span class="pill"><span class="dot ok"></span><span id="maskModeBadge">Mask: ALL</span></span>
       <span class="pill"><span class="dot ok"></span>NVENC On-Demand</span>
     </div>
   </header>
@@ -344,7 +345,7 @@
     <span class="proof">RAM + GPU Zeroized (ZeroizeOnDrop + cudaMemsetAsync)</span>
     <span class="proof">Fail-Closed ≤ 33 ms Budget</span>
     <span class="proof">§87 BetrVG • Ephemeral Per-Frame Indices Only</span>
-    <span class="proof">Tailscale-Only Access</span>
+    <span class="proof">Private Network Access (Tailscale / LAN)</span>
   </section>
 
   <section class="kpi-grid">
@@ -385,9 +386,12 @@
       <div class="panel-header">
         <span class="panel-title">ANONYMIZED STREAM // NVENC H.264 1080p30</span>
         <div class="panel-controls">
+          <button class="toggle active" data-mask-mode="all" type="button">All</button>
+          <button class="toggle" data-mask-mode="body" type="button">Face + Body (Arms Free)</button>
+          <button class="toggle" data-mask-mode="face" type="button">Face Only</button>
           <button id="btnRtcRetry" class="btn" type="button">Reconnect</button>
-          <a class="btn" href="http://127.0.0.1:{{WEBRTC_PORT}}/anonymized" target="_blank" rel="noreferrer">WebRTC Tab</a>
-          <a class="btn" href="http://127.0.0.1:{{HLS_PORT}}/anonymized" target="_blank" rel="noreferrer">HLS</a>
+          <a class="btn" href="http://{{MEDIA_HOST}}:{{WEBRTC_PORT}}/anonymized" target="_blank" rel="noreferrer">WebRTC Tab</a>
+          <a class="btn" href="http://{{MEDIA_HOST}}:{{HLS_PORT}}/anonymized" target="_blank" rel="noreferrer">HLS</a>
         </div>
       </div>
       <div class="viewport">
@@ -404,6 +408,7 @@
         <span class="panel-title">KINEMATIC TELEMETRY // PURE MQTT JSON (ZERO VIDEO)</span>
         <div class="panel-controls">
           <button id="btnMode" class="toggle active" type="button">Full Body (17)</button>
+          <button id="btnHands" class="toggle active" type="button">Hands (21)</button>
           <button id="btnLabels" class="toggle" type="button">Joint Labels</button>
           <button id="btnAngles" class="toggle active" type="button">Ergonomic Angles</button>
         </div>
@@ -438,7 +443,7 @@
     </div>
   </section>
 
-<script src="http://127.0.0.1:{{WEBRTC_PORT}}/anonymized/reader.js"></script>
+<script src="http://{{MEDIA_HOST}}:{{WEBRTC_PORT}}/anonymized/reader.js"></script>
 <script>
 (() => {
   const WEBRTC_PORT = {{WEBRTC_PORT}};
@@ -452,10 +457,27 @@
     [1, 2], [0, 1], [0, 2], [1, 3], [2, 4], [3, 5], [4, 6]
   ];
 
+  const HAND_EDGES = [
+    [0, 1], [1, 2], [2, 3], [3, 4],
+    [0, 5], [5, 6], [6, 7], [7, 8],
+    [0, 9], [9, 10], [10, 11], [11, 12],
+    [0, 13], [13, 14], [14, 15], [15, 16],
+    [0, 17], [17, 18], [18, 19], [19, 20],
+    [5, 9], [9, 13], [13, 17]
+  ];
+
+  const MASK_MODE_LABELS = {
+    all: "Mask: ALL",
+    body: "Mask: BODY (ARMS FREE)",
+    face: "Mask: FACE ONLY",
+  };
+
   const state = {
     fullBody: true,
+    showHands: true,
     showLabels: false,
     showAngles: true,
+    maskMode: "all",
     subjectsOnly: false,
     pauseJson: false,
     msgTimestamps: [],
@@ -471,6 +493,7 @@
     sseLabel: document.getElementById("sseLabel"),
     rtcDot: document.getElementById("rtcDot"),
     rtcLabel: document.getElementById("rtcLabel"),
+    maskModeBadge: document.getElementById("maskModeBadge"),
     kpiFps: document.getElementById("kpiFps"),
     kpiFpsSub: document.getElementById("kpiFpsSub"),
     kpiInfer: document.getElementById("kpiInfer"),
@@ -492,17 +515,58 @@
     chartStats: document.getElementById("chartStats"),
     jsonBox: document.getElementById("jsonBox"),
     btnMode: document.getElementById("btnMode"),
+    btnHands: document.getElementById("btnHands"),
     btnLabels: document.getElementById("btnLabels"),
     btnAngles: document.getElementById("btnAngles"),
+    maskButtons: Array.from(document.querySelectorAll("[data-mask-mode]")),
     btnSubjectsOnly: document.getElementById("btnSubjectsOnly"),
     btnPauseJson: document.getElementById("btnPauseJson"),
     btnRtcRetry: document.getElementById("btnRtcRetry"),
   };
 
+  function syncControlUi(mode) {
+    if (mode && MASK_MODE_LABELS[mode]) {
+      state.maskMode = mode;
+      el.maskModeBadge.textContent = MASK_MODE_LABELS[mode];
+      for (const btn of el.maskButtons) {
+        btn.classList.toggle("active", btn.dataset.maskMode === mode);
+      }
+    }
+  }
+
+  async function sendControl(payload) {
+    try {
+      const resp = await fetch("/api/control", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) {
+        console.warn("Control update rejected:", resp.status);
+      }
+    } catch (err) {
+      console.warn("Control update failed:", err);
+    }
+  }
+
+  for (const btn of el.maskButtons) {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.maskMode;
+      syncControlUi(mode);
+      sendControl({ mask_mode: mode });
+    });
+  }
+
   el.btnMode.addEventListener("click", () => {
     state.fullBody = !state.fullBody;
     el.btnMode.textContent = state.fullBody ? "Full Body (17)" : "Upper Body (11)";
     el.btnMode.classList.toggle("active", state.fullBody);
+    if (state.latestFrame) drawPoseCanvas(state.latestFrame);
+  });
+
+  el.btnHands.addEventListener("click", () => {
+    state.showHands = !state.showHands;
+    el.btnHands.classList.toggle("active", state.showHands);
     if (state.latestFrame) drawPoseCanvas(state.latestFrame);
   });
 
@@ -615,7 +679,13 @@
     }
 
     const subjects = Array.isArray(frame.subjects) ? frame.subjects : [];
-    el.poseBadge.textContent = `Subjects: ${subjects.length} • Mode: ${state.fullBody ? "COCO-17" : "Upper-11"}`;
+    const totalHands = subjects.reduce(
+      (acc, s) => acc + (Array.isArray(s.hands) ? s.hands.length : 0),
+      0
+    );
+    el.poseBadge.textContent = totalHands > 0
+      ? `Subjects: ${subjects.length} • Hands: ${totalHands} • Mode: ${state.fullBody ? "COCO-17" : "Upper-11"}`
+      : `Subjects: ${subjects.length} • Mode: ${state.fullBody ? "COCO-17" : "Upper-11"}`;
 
     if (subjects.length === 0) {
       ctx.fillStyle = "rgba(148, 163, 184, 0.35)";
@@ -672,6 +742,44 @@
           ctx.fillStyle = "#e2e8f0";
           ctx.font = "10px monospace";
           ctx.fillText(kp.name, px + 7, py + 3);
+        }
+      }
+
+      if (state.showHands && Array.isArray(subj.hands)) {
+        for (const hand of subj.hands) {
+          const hLm = Array.isArray(hand.landmarks) ? hand.landmarks : [];
+          if (hLm.length < 21) continue;
+
+          ctx.lineWidth = 2.0;
+          ctx.lineCap = "round";
+          ctx.strokeStyle = "#22d3ee";
+          for (const [a, b] of HAND_EDGES) {
+            const ka = hLm[a];
+            const kb = hLm[b];
+            if (!ka || !kb) continue;
+            ctx.beginPath();
+            ctx.moveTo(ka.x * w, ka.y * h);
+            ctx.lineTo(kb.x * w, kb.y * h);
+            ctx.stroke();
+          }
+
+          for (const lm of hLm) {
+            if (!lm) continue;
+            ctx.fillStyle = "#f472b6";
+            ctx.beginPath();
+            ctx.arc(lm.x * w, lm.y * h, 2.8, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          const wrist = hLm[0];
+          if (wrist) {
+            const sideTag = hand.side === "left" ? "L-HAND" : "R-HAND";
+            ctx.fillStyle = "rgba(8, 12, 20, 0.8)";
+            ctx.fillRect(wrist.x * w + 6, wrist.y * h - 10, 44, 13);
+            ctx.fillStyle = "#22d3ee";
+            ctx.font = "600 9px monospace";
+            ctx.fillText(sideTag, wrist.x * w + 8, wrist.y * h);
+          }
         }
       }
 
@@ -820,6 +928,8 @@
     const maskedPx = Number(frame.masked_pixels ?? 0);
     const subjCount = Number(frame.subject_count ?? 0);
 
+    syncControlUi(typeof frame.mask_mode === "string" ? frame.mask_mode : undefined);
+
     el.sseDot.className = "dot ok";
     el.sseLabel.textContent = `MQTT ${fps.toFixed(1)} Hz`;
 
@@ -900,8 +1010,11 @@
       return;
     }
 
+    const rawHost = window.location.hostname || "127.0.0.1";
+    const mediaHost = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+
     activeReader = new MediaMTXWebRTCReader({
-      url: `http://127.0.0.1:${WEBRTC_PORT}/anonymized/whep`,
+      url: `http://${mediaHost}:${WEBRTC_PORT}/anonymized/whep`,
       onError: (err) => {
         el.rtcDot.className = "dot err";
         el.rtcLabel.textContent = "WebRTC Reconnecting";

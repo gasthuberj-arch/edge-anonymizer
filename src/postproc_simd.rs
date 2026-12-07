@@ -2,9 +2,9 @@ use anyhow::Result;
 use zeroize::Zeroizing;
 
 use crate::anonymize::{
-    ANON_RGB, AnonymizeConfig, InputTensor, MODEL_SIZE, NUM_MASK_PROTOS, PROTO_SIZE, PoseDetection,
-    Postprocessor, RawFrame, SegCandidate, apply_pose_bbox_fallback, letterbox_geometry,
-    model_to_source_x, model_to_source_y,
+    ANON_RGB, AnonymizeConfig, FrameDetections, InputTensor, MODEL_SIZE, MaskMode, NUM_MASK_PROTOS,
+    PROTO_SIZE, Postprocessor, RawFrame, SegCandidate, apply_pose_bbox_fallback,
+    letterbox_geometry, model_to_source_x, model_to_source_y, shape_mask_for_mode,
 };
 
 const LETTERBOX_PAD_VAL: f32 = 114.0 / 255.0;
@@ -451,13 +451,11 @@ impl Postprocessor for CpuSimdPostprocessor {
     fn anonymize_inplace(
         &mut self,
         frame: &mut RawFrame,
-        seg_candidates: &[SegCandidate],
-        seg_protos: &[f32],
-        pose_detections: &[PoseDetection],
+        detections: &FrameDetections<'_>,
         tensor: &InputTensor,
         cfg: &AnonymizeConfig,
     ) -> Result<usize> {
-        if seg_candidates.is_empty() && pose_detections.is_empty() {
+        if detections.seg_candidates.is_empty() && detections.pose_detections.is_empty() {
             return Ok(0);
         }
 
@@ -469,9 +467,22 @@ impl Postprocessor for CpuSimdPostprocessor {
         }
 
         self.ensure_mask_buffers(pixels, w);
-        self.synthesize_person_mask_into(seg_candidates, seg_protos, tensor, cfg.mask_threshold);
-        apply_pose_bbox_fallback(&mut self.raw_mask[..pixels], pose_detections, tensor);
-        self.dilate_mask_into(w, h, cfg.mask_dilation_px);
+        if cfg.mask_mode == MaskMode::Face {
+            self.dilated_mask[..pixels].fill(0);
+            shape_mask_for_mode(&mut self.dilated_mask[..pixels], tensor, detections, cfg);
+        } else {
+            self.synthesize_person_mask_into(
+                detections.seg_candidates,
+                detections.seg_protos,
+                tensor,
+                cfg.mask_threshold,
+            );
+            apply_pose_bbox_fallback(&mut self.raw_mask[..pixels], detections.pose_detections, tensor);
+            self.dilate_mask_into(w, h, cfg.mask_dilation_px);
+            if cfg.mask_mode != MaskMode::All {
+                shape_mask_for_mode(&mut self.dilated_mask[..pixels], tensor, detections, cfg);
+            }
+        }
 
         let masked = apply_mask_and_count_simd(
             &mut frame.data.as_mut_slice()[..pixels * 3],

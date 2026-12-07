@@ -33,6 +33,8 @@
       cfg.encoder
       "--mask-dilation-px"
       (toString cfg.maskDilationPx)
+      "--mask-mode"
+      cfg.maskMode
       "--max-inference-ms"
       (toString cfg.maxInferenceMs)
       "--conf-threshold"
@@ -46,6 +48,7 @@
       "--rtsp-path"
       cfg.rtspPath
     ]
+    ++ lib.optional (!cfg.enableHands) "--no-hands"
     ++ (
       if cfg.mqttEnable
       then [
@@ -200,6 +203,18 @@ in {
       description = "Morphological mask dilation radius in pixels around detected human silhouettes.";
     };
 
+    maskMode = lib.mkOption {
+      type = lib.types.enum ["all" "body" "face"];
+      default = "all";
+      description = "Initial anonymization mask mode (`all`, `body` for face+body with arms/hands free, or `face` only).";
+    };
+
+    enableHands = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Enable optional 21-point hand landmark detection when hand_landmarks_detector.onnx is present.";
+    };
+
     maxInferenceMs = lib.mkOption {
       type = lib.types.ints.positive;
       default = 33;
@@ -251,7 +266,13 @@ in {
     mqttTopic = lib.mkOption {
       type = lib.types.str;
       default = "robotics/telemetry/kinematics";
-      description = "MQTT topic for normalized 17-keypoint telemetry payloads.";
+      description = "MQTT topic for normalized keypoint and hand telemetry payloads.";
+    };
+
+    allowLiveControl = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Allow anonymous MQTT writes on `<mqttTopic>/control` for live mask mode switching (enable only on trusted demo/lab LANs).";
     };
 
     volatileJournal = lib.mkOption {
@@ -339,7 +360,11 @@ in {
           address = "0.0.0.0";
           port = cfg.mqttPort;
           omitPasswordAuth = true;
-          acl = ["topic readwrite ${cfg.mqttTopic}"];
+          acl =
+            [
+              "topic readwrite ${cfg.mqttTopic}"
+            ]
+            ++ lib.optional cfg.allowLiveControl "topic readwrite ${cfg.mqttTopic}/control";
           settings.allow_anonymous = true;
         }
       ];

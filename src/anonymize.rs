@@ -13,6 +13,11 @@ pub const NUM_COCO_CLASSES: usize = 80;
 pub const NUM_KEYPOINTS: usize = 17;
 pub const UPPER_BODY_KEYPOINTS: usize = 11;
 
+pub const HAND_MODEL_SIZE: u32 = 224;
+pub const NUM_HAND_LANDMARKS: usize = 21;
+pub const MAX_HAND_CROPS_PER_FRAME: usize = 4;
+pub const HAND_PRESENCE_THRESHOLD: f32 = 0.45;
+
 pub const ANON_RGB: [u8; 3] = [128, 128, 128];
 const LETTERBOX_PAD_VAL: f32 = 114.0 / 255.0;
 
@@ -36,6 +41,30 @@ pub const COCO_KEYPOINT_NAMES: [&str; NUM_KEYPOINTS] = [
     "right_ankle",
 ];
 
+pub const HAND_LANDMARK_NAMES: [&str; NUM_HAND_LANDMARKS] = [
+    "wrist",
+    "thumb_cmc",
+    "thumb_mcp",
+    "thumb_ip",
+    "thumb_tip",
+    "index_mcp",
+    "index_pip",
+    "index_dip",
+    "index_tip",
+    "middle_mcp",
+    "middle_pip",
+    "middle_dip",
+    "middle_tip",
+    "ring_mcp",
+    "ring_pip",
+    "ring_dip",
+    "ring_tip",
+    "pinky_mcp",
+    "pinky_pip",
+    "pinky_dip",
+    "pinky_tip",
+];
+
 const COCO_SKELETON_EDGES: [(usize, usize); 19] = [
     (15, 13),
     (13, 11),
@@ -56,6 +85,32 @@ const COCO_SKELETON_EDGES: [(usize, usize); 19] = [
     (2, 4),
     (3, 5),
     (4, 6),
+];
+
+const HAND_SKELETON_EDGES: [(usize, usize); 23] = [
+    (0, 1),
+    (1, 2),
+    (2, 3),
+    (3, 4),
+    (0, 5),
+    (5, 6),
+    (6, 7),
+    (7, 8),
+    (0, 9),
+    (9, 10),
+    (10, 11),
+    (11, 12),
+    (0, 13),
+    (13, 14),
+    (14, 15),
+    (15, 16),
+    (0, 17),
+    (17, 18),
+    (18, 19),
+    (19, 20),
+    (5, 9),
+    (9, 13),
+    (13, 17),
 ];
 
 /// Raw RGB24 frame held exclusively in volatile RAM and wiped on drop.
@@ -123,6 +178,78 @@ pub enum PostprocKind {
     CpuScalar,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[repr(u8)]
+pub enum MaskMode {
+    /// Mask full person silhouettes (strict default).
+    All = 0,
+    /// Mask face/head and body (torso + legs) while keeping arms & hands visible.
+    Body = 1,
+    /// Mask face/head regions only.
+    Face = 2,
+}
+
+impl MaskMode {
+    pub fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::Body,
+            2 => Self::Face,
+            _ => Self::All,
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "all" => Some(Self::All),
+            "body" => Some(Self::Body),
+            "face" => Some(Self::Face),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Body => "body",
+            Self::Face => "face",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HandSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HandCropSpec {
+    pub subject_index: usize,
+    pub side: HandSide,
+    pub palm_cx: f32,
+    pub palm_cy: f32,
+    pub crop_size: f32,
+    pub right_x: f32,
+    pub right_y: f32,
+    pub down_x: f32,
+    pub down_y: f32,
+}
+
+/// NHWC `1x224x224x3` f32 hand crop tensor wiped immediately on drop.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct HandCropTensor {
+    pub data: Zeroizing<Vec<f32>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HandRawOutput {
+    /// 21 `(x, y, z)` coordinates in `[0.0, 224.0]` crop pixel coordinates.
+    pub landmarks: [(f32, f32, f32); NUM_HAND_LANDMARKS],
+    pub presence: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct AnonymizeConfig {
     pub mask_dilation_px: u32,
@@ -130,6 +257,8 @@ pub struct AnonymizeConfig {
     pub conf_threshold: f32,
     pub iou_threshold: f32,
     pub mask_threshold: f32,
+    pub mask_mode: MaskMode,
+    pub enable_hands: bool,
 }
 
 impl Default for AnonymizeConfig {
@@ -140,6 +269,8 @@ impl Default for AnonymizeConfig {
             conf_threshold: 0.35,
             iou_threshold: 0.45,
             mask_threshold: 0.50,
+            mask_mode: MaskMode::All,
+            enable_hands: true,
         }
     }
 }
@@ -185,10 +316,19 @@ pub struct Keypoint {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct HandTelemetry {
+    pub side: HandSide,
+    pub confidence: f32,
+    pub landmarks: Vec<Keypoint>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SubjectTelemetry {
     pub subject_index: usize,
     pub upper_body: Vec<Keypoint>,
     pub full_body: Vec<Keypoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hands: Vec<HandTelemetry>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -200,13 +340,30 @@ pub struct TelemetryFrame {
     pub postproc_ms: u64,
     pub total_ms: u64,
     pub masked_pixels: usize,
+    pub mask_mode: MaskMode,
     pub subject_count: usize,
     pub subjects: Vec<SubjectTelemetry>,
+}
+
+/// Decoded detections and hand landmarks passed into a `Postprocessor`.
+pub struct FrameDetections<'a> {
+    pub seg_candidates: &'a [SegCandidate],
+    pub seg_protos: &'a [f32],
+    pub pose_detections: &'a [PoseDetection],
+    pub hands_per_subject: &'a [Vec<HandTelemetry>],
 }
 
 /// Abstract inference engine implemented by CPU ORT, TensorRT shim, or mock backend.
 pub trait InferenceBackend: Send {
     fn infer(&mut self, input: &InputTensor) -> Result<RawOutputs>;
+
+    fn has_hand_model(&self) -> bool {
+        false
+    }
+
+    fn infer_hand(&mut self, _crop: &HandCropTensor) -> Result<Option<HandRawOutput>> {
+        Ok(None)
+    }
 }
 
 /// Abstract preprocessing, mask synthesis/dilation, and wipe engine.
@@ -216,9 +373,7 @@ pub trait Postprocessor: Send {
     fn anonymize_inplace(
         &mut self,
         frame: &mut RawFrame,
-        seg_candidates: &[SegCandidate],
-        seg_protos: &[f32],
-        pose_detections: &[PoseDetection],
+        detections: &FrameDetections<'_>,
         tensor: &InputTensor,
         cfg: &AnonymizeConfig,
     ) -> Result<usize>;
@@ -240,25 +395,35 @@ impl Postprocessor for CpuScalarPostprocessor {
     fn anonymize_inplace(
         &mut self,
         frame: &mut RawFrame,
-        seg_candidates: &[SegCandidate],
-        seg_protos: &[f32],
-        pose_detections: &[PoseDetection],
+        detections: &FrameDetections<'_>,
         tensor: &InputTensor,
         cfg: &AnonymizeConfig,
     ) -> Result<usize> {
-        if seg_candidates.is_empty() && pose_detections.is_empty() {
+        if detections.seg_candidates.is_empty() && detections.pose_detections.is_empty() {
             return Ok(0);
         }
-        let mut raw_mask = synthesize_person_mask(
-            seg_candidates,
-            seg_protos,
-            tensor,
-            cfg.mask_threshold,
-        );
-        apply_pose_bbox_fallback(&mut raw_mask, pose_detections, tensor);
-        let dilated = dilate_mask(&raw_mask, frame.width, frame.height, cfg.mask_dilation_px);
-        let count = dilated.iter().filter(|&&v| v != 0).count();
-        apply_mask_inplace(frame, &dilated);
+        let pixels = (frame.width as usize).saturating_mul(frame.height as usize);
+        let mut final_mask = if cfg.mask_mode == MaskMode::Face {
+            let mut m = vec![0u8; pixels];
+            shape_mask_for_mode(&mut m, tensor, detections, cfg);
+            m
+        } else {
+            let mut raw_mask = synthesize_person_mask(
+                detections.seg_candidates,
+                detections.seg_protos,
+                tensor,
+                cfg.mask_threshold,
+            );
+            apply_pose_bbox_fallback(&mut raw_mask, detections.pose_detections, tensor);
+            let mut dilated =
+                dilate_mask(&raw_mask, frame.width, frame.height, cfg.mask_dilation_px);
+            shape_mask_for_mode(&mut dilated, tensor, detections, cfg);
+            dilated
+        };
+
+        let count = final_mask.iter().filter(|&&v| v != 0).count();
+        apply_mask_inplace(frame, &final_mask);
+        final_mask.zeroize();
         Ok(count)
     }
 }
@@ -746,11 +911,447 @@ pub fn apply_mask_inplace(frame: &mut RawFrame, dilated_mask: &[u8]) {
     }
 }
 
-/// Extracts normalized `[0.0, 1.0]` COCO-17 keypoints with ephemeral `subject_index: 0..N`.
+/// Builds up to `MAX_HAND_CROPS_PER_FRAME` rotated square hand crop specifications
+/// from detected pose wrists (`9`, `10`) and elbows (`7`, `8`).
+pub fn build_hand_crop_specs(poses: &[PoseDetection], tensor: &InputTensor) -> Vec<HandCropSpec> {
+    let mut specs = Vec::new();
+    let min_dim = tensor.src_width.min(tensor.src_height).max(1) as f32;
+    let max_crop = (min_dim * 0.75).max(144.0);
+
+    for (subject_index, pose) in poses.iter().enumerate() {
+        let bx1 = model_to_source_x(pose.bbox.x1, tensor.pad_x, tensor.scale, tensor.src_width);
+        let bx2 = model_to_source_x(pose.bbox.x2, tensor.pad_x, tensor.scale, tensor.src_width);
+        let bbox_w = (bx2 - bx1).max(1.0);
+
+        for (side, elbow_idx, wrist_idx) in [(HandSide::Left, 7usize, 9usize), (HandSide::Right, 8usize, 10usize)] {
+            if specs.len() >= MAX_HAND_CROPS_PER_FRAME {
+                return specs;
+            }
+            let (wx_m, wy_m, w_conf) = pose.keypoints_model[wrist_idx];
+            if w_conf < 0.25 {
+                continue;
+            }
+            let wx = model_to_source_x(wx_m, tensor.pad_x, tensor.scale, tensor.src_width);
+            let wy = model_to_source_y(wy_m, tensor.pad_y, tensor.scale, tensor.src_height);
+
+            let (ex_m, ey_m, e_conf) = pose.keypoints_model[elbow_idx];
+            let (palm_cx, palm_cy, crop_size, right_x, right_y, down_x, down_y) = if e_conf >= 0.25 {
+                let ex = model_to_source_x(ex_m, tensor.pad_x, tensor.scale, tensor.src_width);
+                let ey = model_to_source_y(ey_m, tensor.pad_y, tensor.scale, tensor.src_height);
+                let dx = wx - ex;
+                let dy = wy - ey;
+                let forearm_len = dx.hypot(dy);
+                if forearm_len >= 8.0 {
+                    let ux = dx / forearm_len;
+                    let uy = dy / forearm_len;
+                    let cx = wx + 0.38 * forearm_len * ux;
+                    let cy = wy + 0.38 * forearm_len * uy;
+                    let size = (forearm_len * 1.9).clamp(144.0, max_crop);
+                    (cx, cy, size, -uy, ux, -ux, -uy)
+                } else {
+                    let size = (bbox_w * 0.65).clamp(160.0, 420.0);
+                    (wx, wy, size, 1.0, 0.0, 0.0, 1.0)
+                }
+            } else {
+                let size = (bbox_w * 0.65).clamp(160.0, 420.0);
+                (wx, wy, size, 1.0, 0.0, 0.0, 1.0)
+            };
+
+            specs.push(HandCropSpec {
+                subject_index,
+                side,
+                palm_cx,
+                palm_cy,
+                crop_size,
+                right_x,
+                right_y,
+                down_x,
+                down_y,
+            });
+        }
+    }
+
+    specs
+}
+
+/// Samples a `224x224` NHWC RGB `[0.0, 1.0]` hand crop directly from volatile `RawFrame`.
+pub fn extract_hand_crop(frame: &RawFrame, spec: &HandCropSpec) -> HandCropTensor {
+    let size = HAND_MODEL_SIZE as usize;
+    let mut data = vec![0.0f32; size * size * 3];
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let src = frame.data.as_slice();
+    if w == 0 || h == 0 || src.len() < w * h * 3 {
+        return HandCropTensor {
+            data: Zeroizing::new(data),
+        };
+    }
+
+    let inv_size = 1.0 / HAND_MODEL_SIZE as f32;
+    let inv_255 = 1.0 / 255.0;
+    let max_x = (w - 1) as isize;
+    let max_y = (h - 1) as isize;
+
+    for cy in 0..size {
+        let ny = ((cy as f32 + 0.5) * inv_size - 0.5) * spec.crop_size;
+        let row_cx = spec.palm_cx + ny * spec.down_x;
+        let row_cy = spec.palm_cy + ny * spec.down_y;
+
+        for cx in 0..size {
+            let nx = ((cx as f32 + 0.5) * inv_size - 0.5) * spec.crop_size;
+            let sx = row_cx + nx * spec.right_x;
+            let sy = row_cy + nx * spec.right_y;
+
+            let dst_idx = (cy * size + cx) * 3;
+            if sx < 0.0 || sy < 0.0 || sx > max_x as f32 || sy > max_y as f32 {
+                continue;
+            }
+
+            let x0 = (sx.floor() as isize).clamp(0, max_x) as usize;
+            let y0 = (sy.floor() as isize).clamp(0, max_y) as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let wx = (sx - x0 as f32).clamp(0.0, 1.0);
+            let wy = (sy - y0 as f32).clamp(0.0, 1.0);
+
+            let i00 = (y0 * w + x0) * 3;
+            let i10 = (y0 * w + x1) * 3;
+            let i01 = (y1 * w + x0) * 3;
+            let i11 = (y1 * w + x1) * 3;
+
+            for c in 0..3 {
+                let top = src[i00 + c] as f32 + wx * (src[i10 + c] as f32 - src[i00 + c] as f32);
+                let bot = src[i01 + c] as f32 + wx * (src[i11 + c] as f32 - src[i01 + c] as f32);
+                data[dst_idx + c] = (top + wy * (bot - top)) * inv_255;
+            }
+        }
+    }
+
+    HandCropTensor {
+        data: Zeroizing::new(data),
+    }
+}
+
+/// Maps 21 `[0, 224]` hand landmarks back into normalized `[0.0, 1.0]` frame coordinates.
+pub fn map_hand_landmarks(
+    spec: &HandCropSpec,
+    raw: &HandRawOutput,
+    src_w: u32,
+    src_h: u32,
+) -> HandTelemetry {
+    let w_f = src_w.max(1) as f32;
+    let h_f = src_h.max(1) as f32;
+    let inv_size = 1.0 / HAND_MODEL_SIZE as f32;
+    let conf = raw.presence.clamp(0.0, 1.0);
+
+    let landmarks = raw
+        .landmarks
+        .iter()
+        .enumerate()
+        .map(|(k, &(lx, ly, _lz))| {
+            let nx = (lx * inv_size - 0.5) * spec.crop_size;
+            let ny = (ly * inv_size - 0.5) * spec.crop_size;
+            let sx = spec.palm_cx + nx * spec.right_x + ny * spec.down_x;
+            let sy = spec.palm_cy + nx * spec.right_y + ny * spec.down_y;
+            Keypoint {
+                name: HAND_LANDMARK_NAMES[k],
+                x: (sx / w_f).clamp(0.0, 1.0),
+                y: (sy / h_f).clamp(0.0, 1.0),
+                confidence: conf,
+            }
+        })
+        .collect();
+
+    HandTelemetry {
+        side: spec.side,
+        confidence: conf,
+        landmarks,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FaceEllipse {
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+}
+
+fn pose_kp_src(pose: &PoseDetection, idx: usize, tensor: &InputTensor) -> Option<(f32, f32)> {
+    let (mx, my, conf) = pose.keypoints_model[idx];
+    if conf < 0.25 {
+        return None;
+    }
+    Some((
+        model_to_source_x(mx, tensor.pad_x, tensor.scale, tensor.src_width),
+        model_to_source_y(my, tensor.pad_y, tensor.scale, tensor.src_height),
+    ))
+}
+
+fn bbox_to_source(bbox: &BBox, tensor: &InputTensor) -> (f32, f32, f32, f32, f32, f32) {
+    let bx1 = model_to_source_x(bbox.x1, tensor.pad_x, tensor.scale, tensor.src_width);
+    let by1 = model_to_source_y(bbox.y1, tensor.pad_y, tensor.scale, tensor.src_height);
+    let bx2 = model_to_source_x(bbox.x2, tensor.pad_x, tensor.scale, tensor.src_width);
+    let by2 = model_to_source_y(bbox.y2, tensor.pad_y, tensor.scale, tensor.src_height);
+    let bw = (bx2 - bx1).max(1.0);
+    let bh = (by2 - by1).max(1.0);
+    (bx1, by1, bx2, by2, bw, bh)
+}
+
+fn head_fallback_ellipse(bbox: &BBox, tensor: &InputTensor, dil: f32) -> FaceEllipse {
+    let (bx1, by1, bx2, _by2, bw, bh) = bbox_to_source(bbox, tensor);
+    FaceEllipse {
+        cx: (bx1 + bx2) * 0.5,
+        cy: by1 + bh * 0.14,
+        rx: bw * 0.26 + dil,
+        ry: bh * 0.16 + dil,
+    }
+}
+
+fn compute_face_ellipse(
+    pose: &PoseDetection,
+    tensor: &InputTensor,
+    dilation_px: u32,
+) -> FaceEllipse {
+    let (_bx1, _by1, _bx2, _by2, bw, bh) = bbox_to_source(&pose.bbox, tensor);
+    let dil = dilation_px as f32;
+
+    let mut head_pts = Vec::with_capacity(5);
+    for k in 0..5 {
+        if let Some(pt) = pose_kp_src(pose, k, tensor) {
+            head_pts.push(pt);
+        }
+    }
+
+    if head_pts.is_empty() {
+        return head_fallback_ellipse(&pose.bbox, tensor, dil);
+    }
+
+    let cx = head_pts.iter().map(|p| p.0).sum::<f32>() / head_pts.len() as f32;
+    let cy = head_pts.iter().map(|p| p.1).sum::<f32>() / head_pts.len() as f32;
+    let max_dist = head_pts
+        .iter()
+        .map(|&(x, y)| (x - cx).hypot(y - cy))
+        .fold(0.0f32, f32::max);
+
+    let mut r = (max_dist * 1.85).max(bw * 0.22);
+    if let (Some(le), Some(re)) = (pose_kp_src(pose, 3, tensor), pose_kp_src(pose, 4, tensor)) {
+        r = r.max((le.0 - re.0).hypot(le.1 - re.1) * 0.85);
+    }
+    if let (Some(le), Some(re)) = (pose_kp_src(pose, 1, tensor), pose_kp_src(pose, 2, tensor)) {
+        r = r.max((le.0 - re.0).hypot(le.1 - re.1) * 2.1);
+    }
+    if let (Some(ls), Some(rs)) = (pose_kp_src(pose, 5, tensor), pose_kp_src(pose, 6, tensor)) {
+        r = r.max((ls.0 - rs.0).hypot(ls.1 - rs.1) * 0.36);
+    }
+
+    let max_r = (bw.max(bh) * 0.45).max(18.0);
+    let radius = r.clamp(14.0, max_r);
+    FaceEllipse {
+        cx,
+        cy,
+        rx: radius + dil,
+        ry: radius * 1.25 + dil,
+    }
+}
+
+fn paint_ellipse(mask: &mut [u8], w: usize, h: usize, e: FaceEllipse, val: u8) {
+    if w == 0 || h == 0 || e.rx <= 0.0 || e.ry <= 0.0 || mask.len() < w * h {
+        return;
+    }
+    let x0 = (e.cx - e.rx).floor().max(0.0) as usize;
+    let y0 = (e.cy - e.ry).floor().max(0.0) as usize;
+    let x1 = ((e.cx + e.rx).ceil() as usize + 1).min(w);
+    let y1 = ((e.cy + e.ry).ceil() as usize + 1).min(h);
+    let inv_rx2 = 1.0 / (e.rx * e.rx);
+    let inv_ry2 = 1.0 / (e.ry * e.ry);
+
+    for y in y0..y1 {
+        let dy = y as f32 - e.cy;
+        let dy_term = dy * dy * inv_ry2;
+        if dy_term > 1.0 {
+            continue;
+        }
+        let row = &mut mask[y * w..(y + 1) * w];
+        for (x, cell) in row[x0..x1].iter_mut().enumerate() {
+            let dx = (x + x0) as f32 - e.cx;
+            if dx * dx * inv_rx2 + dy_term <= 1.0 {
+                *cell = val;
+            }
+        }
+    }
+}
+
+fn paint_capsule(
+    mask: &mut [u8],
+    w: usize,
+    h: usize,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    radius: f32,
+    val: u8,
+) {
+    if w == 0 || h == 0 || radius <= 0.0 || mask.len() < w * h {
+        return;
+    }
+    let x0 = (p0.0.min(p1.0) - radius).floor().max(0.0) as usize;
+    let y0 = (p0.1.min(p1.1) - radius).floor().max(0.0) as usize;
+    let x1 = ((p0.0.max(p1.0) + radius).ceil() as usize + 1).min(w);
+    let y1 = ((p0.1.max(p1.1) + radius).ceil() as usize + 1).min(h);
+    let r2 = radius * radius;
+    let vx = p1.0 - p0.0;
+    let vy = p1.1 - p0.1;
+    let len2 = vx * vx + vy * vy;
+
+    for y in y0..y1 {
+        let py = y as f32;
+        let row = &mut mask[y * w..(y + 1) * w];
+        for (off, cell) in row[x0..x1].iter_mut().enumerate() {
+            let px = (x0 + off) as f32;
+            let t = if len2 > 1e-6 {
+                (((px - p0.0) * vx + (py - p0.1) * vy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dx = px - (p0.0 + t * vx);
+            let dy = py - (p0.1 + t * vy);
+            if dx * dx + dy * dy <= r2 {
+                *cell = val;
+            }
+        }
+    }
+}
+
+fn paint_fail_closed_faces(
+    mask: &mut [u8],
+    w: usize,
+    h: usize,
+    tensor: &InputTensor,
+    detections: &FrameDetections<'_>,
+    dilation_px: u32,
+) {
+    let dil = dilation_px as f32;
+    for pose in detections.pose_detections {
+        let face = compute_face_ellipse(pose, tensor, dilation_px);
+        paint_ellipse(mask, w, h, face, 1);
+    }
+    for seg in detections.seg_candidates {
+        let has_matching_pose = detections
+            .pose_detections
+            .iter()
+            .any(|pose| box_iou(&seg.bbox, &pose.bbox) >= 0.25);
+        if !has_matching_pose {
+            paint_ellipse(mask, w, h, head_fallback_ellipse(&seg.bbox, tensor, dil), 1);
+        }
+    }
+}
+
+/// Shapes a full-resolution binary mask according to `cfg.mask_mode`.
+pub fn shape_mask_for_mode(
+    mask: &mut [u8],
+    tensor: &InputTensor,
+    detections: &FrameDetections<'_>,
+    cfg: &AnonymizeConfig,
+) {
+    let w = tensor.src_width as usize;
+    let h = tensor.src_height as usize;
+    if w == 0 || h == 0 || mask.len() < w * h {
+        return;
+    }
+    let dil = cfg.mask_dilation_px as f32;
+
+    match cfg.mask_mode {
+        MaskMode::All => {}
+        MaskMode::Face => {
+            mask[..w * h].fill(0);
+            paint_fail_closed_faces(mask, w, h, tensor, detections, cfg.mask_dilation_px);
+        }
+        MaskMode::Body => {
+            for (subj_idx, pose) in detections.pose_detections.iter().enumerate() {
+                let (_bx1, _by1, _bx2, _by2, bw, bh) = bbox_to_source(&pose.bbox, tensor);
+                let max_r = (bw.max(bh) * 0.16).max(18.0);
+
+                let forearm_len = [(7usize, 9usize), (8usize, 10usize)]
+                    .into_iter()
+                    .filter_map(|(ei, wi)| {
+                        let e = pose_kp_src(pose, ei, tensor)?;
+                        let wr = pose_kp_src(pose, wi, tensor)?;
+                        Some((wr.0 - e.0).hypot(wr.1 - e.1))
+                    })
+                    .filter(|&len| len >= 8.0)
+                    .fold(0.0f32, f32::max);
+
+                let base_r = if forearm_len > 0.0 {
+                    forearm_len * 0.28
+                } else if let (Some(ls), Some(rs)) =
+                    (pose_kp_src(pose, 5, tensor), pose_kp_src(pose, 6, tensor))
+                {
+                    (ls.0 - rs.0).hypot(ls.1 - rs.1) * 0.22
+                } else {
+                    bw * 0.10
+                };
+                let arm_r = base_r.clamp(14.0, max_r) + dil * 0.75;
+
+                for (si, ei, wi) in [(5usize, 7usize, 9usize), (6usize, 8usize, 10usize)] {
+                    let sh = pose_kp_src(pose, si, tensor);
+                    let el = pose_kp_src(pose, ei, tensor);
+                    let wr = pose_kp_src(pose, wi, tensor);
+
+                    if let (Some(s), Some(e)) = (sh, el) {
+                        let start = (s.0 + 0.28 * (e.0 - s.0), s.1 + 0.28 * (e.1 - s.1));
+                        paint_capsule(mask, w, h, start, e, arm_r, 0);
+                    }
+                    if let (Some(e), Some(wr_pt)) = (el, wr) {
+                        paint_capsule(mask, w, h, e, wr_pt, arm_r, 0);
+                        let hand_end = (
+                            wr_pt.0 + 0.55 * (wr_pt.0 - e.0),
+                            wr_pt.1 + 0.55 * (wr_pt.1 - e.1),
+                        );
+                        paint_capsule(mask, w, h, wr_pt, hand_end, arm_r * 1.45, 0);
+                    } else if let Some(wr_pt) = wr {
+                        paint_capsule(mask, w, h, wr_pt, wr_pt, arm_r * 1.5, 0);
+                    }
+                }
+
+                if let Some(hands) = detections.hands_per_subject.get(subj_idx) {
+                    let w_f = tensor.src_width as f32;
+                    let h_f = tensor.src_height as f32;
+                    for hand in hands {
+                        if hand.landmarks.is_empty() {
+                            continue;
+                        }
+                        let mut min_x = f32::INFINITY;
+                        let mut min_y = f32::INFINITY;
+                        let mut max_x = f32::NEG_INFINITY;
+                        let mut max_y = f32::NEG_INFINITY;
+                        for lm in &hand.landmarks {
+                            let sx = lm.x * w_f;
+                            let sy = lm.y * h_f;
+                            min_x = min_x.min(sx);
+                            min_y = min_y.min(sy);
+                            max_x = max_x.max(sx);
+                            max_y = max_y.max(sy);
+                        }
+                        let hx = (min_x + max_x) * 0.5;
+                        let hy = (min_y + max_y) * 0.5;
+                        let hr = (max_x - min_x).hypot(max_y - min_y) * 0.55 + dil + 10.0;
+                        paint_capsule(mask, w, h, (hx, hy), (hx, hy), hr.max(20.0), 0);
+                    }
+                }
+            }
+
+            // Fail-closed face protection: arms/hands passing in front of a face never unmask it.
+            paint_fail_closed_faces(mask, w, h, tensor, detections, cfg.mask_dilation_px);
+        }
+    }
+}
+
+/// Extracts normalized `[0.0, 1.0]` COCO-17 keypoints and 21-point hands with ephemeral `subject_index: 0..N`.
 pub fn build_telemetry(
     frame_id: u64,
     timestamp_ns: u64,
     poses: &[PoseDetection],
+    hands_per_subject: &[Vec<HandTelemetry>],
     tensor: &InputTensor,
 ) -> TelemetryFrame {
     let w_f = tensor.src_width.max(1) as f32;
@@ -776,10 +1377,15 @@ pub fn build_telemetry(
                 })
                 .collect();
             let upper_body = full_body[..UPPER_BODY_KEYPOINTS].to_vec();
+            let hands = hands_per_subject
+                .get(subject_index)
+                .cloned()
+                .unwrap_or_default();
             SubjectTelemetry {
                 subject_index,
                 upper_body,
                 full_body,
+                hands,
             }
         })
         .collect();
@@ -791,6 +1397,7 @@ pub fn build_telemetry(
         postproc_ms: 0,
         total_ms: 0,
         masked_pixels: 0,
+        mask_mode: MaskMode::All,
         subject_count: subjects.len(),
         subjects,
     }
@@ -850,7 +1457,7 @@ fn draw_line(
     }
 }
 
-/// Draws COCO-17 skeleton joints & limbs onto an already-anonymized RGB24 buffer.
+/// Draws COCO-17 body and 21-point hand skeletons onto an already-anonymized RGB24 buffer.
 pub fn draw_skeleton_overlay(
     buf: &mut [u8],
     width: u32,
@@ -862,27 +1469,48 @@ pub fn draw_skeleton_overlay(
     let h_f = height as f32;
     let limb_rgb = [0, 220, 120];
     let joint_rgb = [255, 200, 40];
+    let hand_bone_rgb = [34, 211, 238];
+    let hand_joint_rgb = [244, 114, 182];
 
     for subj in &telemetry.subjects {
-        if subj.full_body.len() < NUM_KEYPOINTS {
-            continue;
+        if subj.full_body.len() >= NUM_KEYPOINTS {
+            for &(a, b) in &COCO_SKELETON_EDGES {
+                let ka = &subj.full_body[a];
+                let kb = &subj.full_body[b];
+                if ka.confidence >= kp_conf_threshold && kb.confidence >= kp_conf_threshold {
+                    let x0 = (ka.x * w_f).round() as i32;
+                    let y0 = (ka.y * h_f).round() as i32;
+                    let x1 = (kb.x * w_f).round() as i32;
+                    let y1 = (kb.y * h_f).round() as i32;
+                    draw_line(buf, width, height, (x0, y0), (x1, y1), limb_rgb);
+                }
+            }
+            for kp in &subj.full_body {
+                if kp.confidence >= kp_conf_threshold {
+                    let x = (kp.x * w_f).round() as i32;
+                    let y = (kp.y * h_f).round() as i32;
+                    draw_circle(buf, width, height, x, y, 3, joint_rgb);
+                }
+            }
         }
-        for &(a, b) in &COCO_SKELETON_EDGES {
-            let ka = &subj.full_body[a];
-            let kb = &subj.full_body[b];
-            if ka.confidence >= kp_conf_threshold && kb.confidence >= kp_conf_threshold {
+
+        for hand in &subj.hands {
+            if hand.landmarks.len() < NUM_HAND_LANDMARKS {
+                continue;
+            }
+            for &(a, b) in &HAND_SKELETON_EDGES {
+                let ka = &hand.landmarks[a];
+                let kb = &hand.landmarks[b];
                 let x0 = (ka.x * w_f).round() as i32;
                 let y0 = (ka.y * h_f).round() as i32;
                 let x1 = (kb.x * w_f).round() as i32;
                 let y1 = (kb.y * h_f).round() as i32;
-                draw_line(buf, width, height, (x0, y0), (x1, y1), limb_rgb);
+                draw_line(buf, width, height, (x0, y0), (x1, y1), hand_bone_rgb);
             }
-        }
-        for kp in &subj.full_body {
-            if kp.confidence >= kp_conf_threshold {
+            for kp in &hand.landmarks {
                 let x = (kp.x * w_f).round() as i32;
                 let y = (kp.y * h_f).round() as i32;
-                draw_circle(buf, width, height, x, y, 3, joint_rgb);
+                draw_circle(buf, width, height, x, y, 2, hand_joint_rgb);
             }
         }
     }
@@ -911,14 +1539,14 @@ pub fn process_frame_with(
 
     let started = Instant::now();
     let infer_res = backend.infer(&tensor);
-    let infer_ms = started.elapsed().as_millis() as u64;
+    let primary_infer_ms = started.elapsed().as_millis() as u64;
 
     let outputs = match infer_res {
-        Ok(out) if infer_ms <= cfg.max_inference_ms => out,
+        Ok(out) if primary_infer_ms <= cfg.max_inference_ms => out,
         Ok(_) => {
             tracing::warn!(
                 frame_id = raw.frame_id,
-                infer_ms,
+                infer_ms = primary_infer_ms,
                 budget_ms = cfg.max_inference_ms,
                 "Fail-closed: inference exceeded latency budget, dropping raw frame"
             );
@@ -938,20 +1566,71 @@ pub fn process_frame_with(
         }
     };
 
-    let post_started = Instant::now();
     let seg_candidates =
         decode_seg_candidates(&outputs.seg_boxes, cfg.conf_threshold, cfg.iou_threshold);
     let pose_detections =
         decode_pose_detections(&outputs.pose_boxes, cfg.conf_threshold, cfg.iou_threshold);
 
-    let masked_pixels = match postproc.anonymize_inplace(
-        &mut raw,
-        &seg_candidates,
-        &outputs.seg_protos,
-        &pose_detections,
-        &tensor,
-        cfg,
-    ) {
+    let mut hands_per_subject: Vec<Vec<HandTelemetry>> = vec![Vec::new(); pose_detections.len()];
+    if cfg.enable_hands && backend.has_hand_model() && !pose_detections.is_empty() {
+        let hand_specs = build_hand_crop_specs(&pose_detections, &tensor);
+        for spec in hand_specs {
+            if started.elapsed().as_millis() as u64 + 6 >= cfg.max_inference_ms {
+                break;
+            }
+            let crop = extract_hand_crop(&raw, &spec);
+            match backend.infer_hand(&crop) {
+                Ok(Some(hand_raw)) if hand_raw.presence >= HAND_PRESENCE_THRESHOLD => {
+                    tracing::debug!(
+                        frame_id = raw.frame_id,
+                        subject_index = spec.subject_index,
+                        side = ?spec.side,
+                        presence = hand_raw.presence,
+                        "Detected 21-point hand landmarks"
+                    );
+                    if let Some(slot) = hands_per_subject.get_mut(spec.subject_index) {
+                        slot.push(map_hand_landmarks(&spec, &hand_raw, raw.width, raw.height));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        frame_id = raw.frame_id,
+                        subject_index = spec.subject_index,
+                        %err,
+                        "Fail-closed: hand landmark inference error, dropping raw frame"
+                    );
+                    drop(crop);
+                    drop(tensor);
+                    drop(raw);
+                    return None;
+                }
+            }
+            drop(crop);
+        }
+    }
+    let infer_ms = started.elapsed().as_millis() as u64;
+    if infer_ms > cfg.max_inference_ms {
+        tracing::warn!(
+            frame_id = raw.frame_id,
+            infer_ms,
+            budget_ms = cfg.max_inference_ms,
+            "Fail-closed: inference including hand landmarks exceeded latency budget, dropping raw frame"
+        );
+        drop(tensor);
+        drop(raw);
+        return None;
+    }
+
+    let post_started = Instant::now();
+    let detections = FrameDetections {
+        seg_candidates: &seg_candidates,
+        seg_protos: &outputs.seg_protos,
+        pose_detections: &pose_detections,
+        hands_per_subject: &hands_per_subject,
+    };
+
+    let masked_pixels = match postproc.anonymize_inplace(&mut raw, &detections, &tensor, cfg) {
         Ok(count) => count,
         Err(err) => {
             tracing::warn!(
@@ -976,16 +1655,24 @@ pub fn process_frame_with(
             max_seg_conf,
             max_pose_conf,
             masked_pixels,
+            mask_mode = cfg.mask_mode.as_str(),
             infer_ms,
             postproc_ms,
             postproc = postproc.name(),
             "Frame detection debug"
         );
     }
-    let mut telemetry = build_telemetry(raw.frame_id, raw.timestamp_ns, &pose_detections, &tensor);
+    let mut telemetry = build_telemetry(
+        raw.frame_id,
+        raw.timestamp_ns,
+        &pose_detections,
+        &hands_per_subject,
+        &tensor,
+    );
     telemetry.infer_ms = infer_ms;
     telemetry.postproc_ms = postproc_ms;
     telemetry.masked_pixels = masked_pixels;
+    telemetry.mask_mode = cfg.mask_mode;
 
     let mut anonymized_buf = raw.data.as_slice().to_vec();
     let width = raw.width;
@@ -1460,9 +2147,7 @@ mod tests {
         fn anonymize_inplace(
             &mut self,
             _frame: &mut RawFrame,
-            _seg_candidates: &[SegCandidate],
-            _seg_protos: &[f32],
-            _pose_detections: &[PoseDetection],
+            _detections: &FrameDetections<'_>,
             _tensor: &InputTensor,
             _cfg: &AnonymizeConfig,
         ) -> Result<usize> {
@@ -1559,18 +2244,18 @@ mod tests {
 
             let mut frame_scalar = raw_scalar;
             let mut frame_simd = raw_simd;
+            let hands: Vec<Vec<HandTelemetry>> = Vec::new();
+            let det_scalar = FrameDetections {
+                seg_candidates: &seg,
+                seg_protos: &out.seg_protos,
+                pose_detections: &poses,
+                hands_per_subject: &hands,
+            };
             let px_scalar = scalar
-                .anonymize_inplace(
-                    &mut frame_scalar,
-                    &seg,
-                    &out.seg_protos,
-                    &poses,
-                    &t_scalar,
-                    &cfg,
-                )
+                .anonymize_inplace(&mut frame_scalar, &det_scalar, &t_scalar, &cfg)
                 .unwrap();
             let px_simd = simd
-                .anonymize_inplace(&mut frame_simd, &seg, &out.seg_protos, &poses, &t_simd, &cfg)
+                .anonymize_inplace(&mut frame_simd, &det_scalar, &t_simd, &cfg)
                 .unwrap();
 
             assert_eq!(px_simd, px_scalar, "{w}x{h} masked_pixels mismatch");
@@ -1629,18 +2314,18 @@ mod tests {
 
             let mut frame_scalar = raw_scalar;
             let mut frame_cuda = raw_cuda;
+            let hands: Vec<Vec<HandTelemetry>> = Vec::new();
+            let det_scalar = FrameDetections {
+                seg_candidates: &seg,
+                seg_protos: &out.seg_protos,
+                pose_detections: &poses,
+                hands_per_subject: &hands,
+            };
             let px_scalar = scalar
-                .anonymize_inplace(
-                    &mut frame_scalar,
-                    &seg,
-                    &out.seg_protos,
-                    &poses,
-                    &t_scalar,
-                    &cfg,
-                )
+                .anonymize_inplace(&mut frame_scalar, &det_scalar, &t_scalar, &cfg)
                 .unwrap();
             let px_cuda = cuda
-                .anonymize_inplace(&mut frame_cuda, &seg, &out.seg_protos, &poses, &t_cuda, &cfg)
+                .anonymize_inplace(&mut frame_cuda, &det_scalar, &t_cuda, &cfg)
                 .unwrap();
 
             let px_diff = px_scalar.abs_diff(px_cuda);
@@ -1744,6 +2429,344 @@ mod tests {
                 "bench_1080p speedup [cuda vs cpu-scalar]: {:.2}x",
                 scalar_avg / cuda_avg.max(0.001)
             );
+        }
+    }
+
+    fn make_standing_pose() -> PoseDetection {
+        let mut keypoints_model = [(0.0f32, 0.0f32, 0.0f32); NUM_KEYPOINTS];
+        // Box roughly centered at x=[220..420], y=[140..500] in 640x480 (scale=1.0, pad_y=80)
+        // Src coords: x=[220..420], y=[60..420]
+        let src_kps = [
+            (320.0, 95.0, 0.95),  // 0 nose
+            (310.0, 88.0, 0.95),  // 1 left_eye
+            (330.0, 88.0, 0.95),  // 2 right_eye
+            (298.0, 95.0, 0.95),  // 3 left_ear
+            (342.0, 95.0, 0.95),  // 4 right_ear
+            (280.0, 155.0, 0.95), // 5 left_shoulder
+            (360.0, 155.0, 0.95), // 6 right_shoulder
+            (240.0, 215.0, 0.95), // 7 left_elbow
+            (400.0, 215.0, 0.95), // 8 right_elbow
+            (215.0, 275.0, 0.95), // 9 left_wrist
+            (425.0, 275.0, 0.95), // 10 right_wrist
+            (295.0, 280.0, 0.95), // 11 left_hip
+            (345.0, 280.0, 0.95), // 12 right_hip
+            (295.0, 345.0, 0.95), // 13 left_knee
+            (345.0, 345.0, 0.95), // 14 right_knee
+            (295.0, 410.0, 0.95), // 15 left_ankle
+            (345.0, 410.0, 0.95), // 16 right_ankle
+        ];
+        for (i, &(sx, sy, conf)) in src_kps.iter().enumerate() {
+            keypoints_model[i] = (sx, sy + 80.0, conf);
+        }
+        PoseDetection {
+            bbox: BBox {
+                x1: 200.0,
+                y1: 140.0,
+                x2: 440.0,
+                y2: 500.0,
+                confidence: 0.95,
+            },
+            keypoints_model,
+        }
+    }
+
+    #[test]
+    fn mask_mode_face_only_and_seg_fallback() {
+        let w = 640u32;
+        let h = 480u32;
+        let raw = RawFrame::new(w, h, 1, 100, vec![20u8; (w * h * 3) as usize]);
+        let tensor = letterbox_preprocess(&raw);
+        let pose = make_standing_pose();
+        let hands: Vec<Vec<HandTelemetry>> = vec![Vec::new()];
+        let cfg = AnonymizeConfig {
+            mask_mode: MaskMode::Face,
+            mask_dilation_px: 4,
+            ..Default::default()
+        };
+
+        let mut mask = vec![1u8; (w * h) as usize];
+        let det = FrameDetections {
+            seg_candidates: &[],
+            seg_protos: &[],
+            pose_detections: &[pose],
+            hands_per_subject: &hands,
+        };
+        shape_mask_for_mode(&mut mask, &tensor, &det, &cfg);
+
+        // Nose (320, 95) must be masked; torso (320, 220) and right wrist (425, 275) must be clear.
+        assert_eq!(mask[95 * w as usize + 320], 1);
+        assert_eq!(mask[220 * w as usize + 320], 0);
+        assert_eq!(mask[275 * w as usize + 425], 0);
+
+        // Seg-only fallback when pose is absent still masks top 28% head zone of seg bbox.
+        let seg_only = SegCandidate {
+            bbox: BBox {
+                x1: 260.0,
+                y1: 180.0, // src y=100
+                x2: 380.0,
+                y2: 480.0, // src y=400
+                confidence: 0.9,
+            },
+            coeffs: [0.0; NUM_MASK_PROTOS],
+        };
+        let mut mask_seg = vec![0u8; (w * h) as usize];
+        let det_seg = FrameDetections {
+            seg_candidates: &[seg_only],
+            seg_protos: &[],
+            pose_detections: &[],
+            hands_per_subject: &[],
+        };
+        shape_mask_for_mode(&mut mask_seg, &tensor, &det_seg, &cfg);
+        assert_eq!(mask_seg[142 * w as usize + 320], 1);
+        assert_eq!(mask_seg[300 * w as usize + 320], 0);
+    }
+
+    #[test]
+    fn mask_mode_body_keeps_arms_free_and_protects_face() {
+        let w = 640u32;
+        let h = 480u32;
+        let raw = RawFrame::new(w, h, 2, 200, vec![20u8; (w * h * 3) as usize]);
+        let tensor = letterbox_preprocess(&raw);
+        let mut pose = make_standing_pose();
+        // Move right wrist right on top of the nose (320, 95) to verify face stays fail-closed masked!
+        pose.keypoints_model[10] = (320.0, 95.0 + 80.0, 0.95);
+
+        let hands: Vec<Vec<HandTelemetry>> = vec![Vec::new()];
+        let cfg = AnonymizeConfig {
+            mask_mode: MaskMode::Body,
+            mask_dilation_px: 4,
+            ..Default::default()
+        };
+
+        // Start with full person bbox masked.
+        let mut mask = vec![0u8; (w * h) as usize];
+        for y in 60..420 {
+            for x in 200..440 {
+                mask[y * w as usize + x] = 1;
+            }
+        }
+        let det = FrameDetections {
+            seg_candidates: &[],
+            seg_protos: &[],
+            pose_detections: &[pose],
+            hands_per_subject: &hands,
+        };
+        shape_mask_for_mode(&mut mask, &tensor, &det, &cfg);
+
+        // Torso remains masked
+        assert_eq!(mask[220 * w as usize + 320], 1);
+        // Left elbow/wrist/hand unmasked
+        assert_eq!(mask[215 * w as usize + 240], 0);
+        assert_eq!(mask[275 * w as usize + 215], 0);
+        // Face remains masked even though right wrist overlapped it!
+        assert_eq!(mask[95 * w as usize + 320], 1);
+    }
+
+    #[test]
+    fn hand_crop_extract_and_inverse_mapping_roundtrip() {
+        assert_zeroize_on_drop::<HandCropTensor>();
+
+        let w = 640u32;
+        let h = 480u32;
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        // Paint bright green square centered over palm_cx=419, palm_cy=240
+        for y in 230..250 {
+            for x in 409..430 {
+                let idx = (y * w as usize + x) * 3;
+                rgb[idx + 1] = 255;
+            }
+        }
+        let mut raw = RawFrame::new(w, h, 3, 300, rgb);
+        let tensor = letterbox_preprocess(&raw);
+
+        // Pose with right elbow=(350, 240), right wrist=(400, 240) -> forearm points +x (rotated 90 deg!)
+        let mut pose = make_standing_pose();
+        pose.keypoints_model[8] = (350.0, 240.0 + 80.0, 0.95);
+        pose.keypoints_model[10] = (400.0, 240.0 + 80.0, 0.95);
+        pose.keypoints_model[9].2 = 0.0; // disable left wrist so only right hand crop builds
+
+        let specs = build_hand_crop_specs(&[pose], &tensor);
+        assert_eq!(specs.len(), 1);
+        let spec = specs[0];
+        assert_eq!(spec.side, HandSide::Right);
+
+        let mut crop = extract_hand_crop(&raw, &spec);
+        assert_eq!(crop.data.len(), 224 * 224 * 3);
+        // Center of crop (112, 112) samples near (palm_cx, palm_cy) = (419, 240), which is green!
+        let center_idx = (112 * 224 + 112) * 3;
+        assert!(crop.data[center_idx + 1] > 0.5);
+
+        // Inverse map crop center (112, 112) back to source coords
+        let mut raw_hand = HandRawOutput {
+            landmarks: [(112.0, 112.0, 0.0); NUM_HAND_LANDMARKS],
+            presence: 0.9,
+        };
+        // Point (112, 56) is 0.25 * crop_size along +u (+x) from palm center
+        raw_hand.landmarks[9] = (112.0, 56.0, 0.0);
+
+        let mapped = map_hand_landmarks(&spec, &raw_hand, w, h);
+        assert_eq!(mapped.landmarks.len(), NUM_HAND_LANDMARKS);
+        assert!((mapped.landmarks[0].x * w as f32 - spec.palm_cx).abs() < 1.5);
+        assert!((mapped.landmarks[0].y * h as f32 - spec.palm_cy).abs() < 1.5);
+        let expected_tip_x = spec.palm_cx + 0.25 * spec.crop_size;
+        assert!((mapped.landmarks[9].x * w as f32 - expected_tip_x).abs() < 1.5);
+        assert!((mapped.landmarks[9].y * h as f32 - spec.palm_cy).abs() < 1.5);
+
+        crop.zeroize();
+        raw.zeroize();
+        assert!(crop.data.iter().all(|&f| f == 0.0));
+    }
+
+    #[test]
+    fn mock_backend_populates_21_point_hands_and_mask_modes() {
+        let mut backend = crate::inference::MockBackend::new();
+        let make_raw = || RawFrame::new(640, 480, 5, 500, vec![10u8; 640 * 480 * 3]);
+
+        let out_all = process_frame(
+            make_raw(),
+            &mut backend,
+            &AnonymizeConfig {
+                mask_mode: MaskMode::All,
+                max_inference_ms: 500,
+                ..Default::default()
+            },
+        )
+        .expect("All mode");
+        let out_body = process_frame(
+            make_raw(),
+            &mut backend,
+            &AnonymizeConfig {
+                mask_mode: MaskMode::Body,
+                max_inference_ms: 500,
+                ..Default::default()
+            },
+        )
+        .expect("Body mode");
+        let out_face = process_frame(
+            make_raw(),
+            &mut backend,
+            &AnonymizeConfig {
+                mask_mode: MaskMode::Face,
+                max_inference_ms: 500,
+                ..Default::default()
+            },
+        )
+        .expect("Face mode");
+
+        assert_eq!(out_all.telemetry.mask_mode, MaskMode::All);
+        assert_eq!(out_body.telemetry.mask_mode, MaskMode::Body);
+        assert_eq!(out_face.telemetry.mask_mode, MaskMode::Face);
+        assert!(out_face.masked_pixels < out_body.masked_pixels);
+        assert!(out_body.masked_pixels < out_all.masked_pixels);
+        assert!(!out_all.telemetry.subjects[0].hands.is_empty());
+        assert_eq!(
+            out_all.telemetry.subjects[0].hands[0].landmarks.len(),
+            NUM_HAND_LANDMARKS
+        );
+    }
+
+    #[test]
+    fn seg_only_face_fallback_protects_overlapping_second_person() {
+        let w = 640u32;
+        let h = 480u32;
+        let raw = RawFrame::new(w, h, 6, 600, vec![20u8; (w * h * 3) as usize]);
+        let tensor = letterbox_preprocess(&raw);
+        let pose = make_standing_pose();
+        // Second person overlaps Pose #1 slightly (IoU ~ 0.155 < 0.25) and has no pose detection.
+        let seg_second = SegCandidate {
+            bbox: BBox {
+                x1: 380.0,
+                y1: 180.0, // src y=100
+                x2: 540.0,
+                y2: 480.0, // src y=400
+                confidence: 0.9,
+            },
+            coeffs: [0.0; NUM_MASK_PROTOS],
+        };
+        let hands: Vec<Vec<HandTelemetry>> = vec![Vec::new()];
+        let det = FrameDetections {
+            seg_candidates: &[seg_second],
+            seg_protos: &[],
+            pose_detections: &[pose],
+            hands_per_subject: &hands,
+        };
+
+        let mut face_mask = vec![1u8; (w * h) as usize];
+        shape_mask_for_mode(
+            &mut face_mask,
+            &tensor,
+            &det,
+            &AnonymizeConfig {
+                mask_mode: MaskMode::Face,
+                mask_dilation_px: 4,
+                ..Default::default()
+            },
+        );
+        assert_eq!(face_mask[142 * w as usize + 460], 1);
+        assert_eq!(face_mask[320 * w as usize + 460], 0);
+
+        let mut body_mask = vec![0u8; (w * h) as usize];
+        shape_mask_for_mode(&mut body_mask, &tensor, &det, &AnonymizeConfig {
+            mask_mode: MaskMode::Body,
+            mask_dilation_px: 4,
+            ..Default::default()
+        });
+        assert_eq!(body_mask[142 * w as usize + 460], 1);
+    }
+
+    #[test]
+    fn single_keypoint_head_uses_bbox_scale() {
+        let w = 640u32;
+        let h = 480u32;
+        let raw = RawFrame::new(w, h, 7, 700, vec![20u8; (w * h * 3) as usize]);
+        let tensor = letterbox_preprocess(&raw);
+        let mut pose = make_standing_pose();
+        for k in 1..=6 {
+            pose.keypoints_model[k].2 = 0.0;
+        }
+        let hands: Vec<Vec<HandTelemetry>> = vec![Vec::new()];
+        let det = FrameDetections {
+            seg_candidates: &[],
+            seg_protos: &[],
+            pose_detections: &[pose],
+            hands_per_subject: &hands,
+        };
+
+        let mut mask = vec![1u8; (w * h) as usize];
+        shape_mask_for_mode(
+            &mut mask,
+            &tensor,
+            &det,
+            &AnonymizeConfig {
+                mask_mode: MaskMode::Face,
+                mask_dilation_px: 0,
+                ..Default::default()
+            },
+        );
+        // bw = 240 -> radius = 52.8; dx = 40 from nose (320, 95) would be unmasked at min-clamp 14.0.
+        assert_eq!(mask[95 * w as usize + 360], 1);
+    }
+
+    #[test]
+    fn mask_mode_parse_strict_rejects_aliases() {
+        assert_eq!(MaskMode::parse_strict("all"), Some(MaskMode::All));
+        assert_eq!(MaskMode::parse_strict("body"), Some(MaskMode::Body));
+        assert_eq!(MaskMode::parse_strict("face"), Some(MaskMode::Face));
+        assert_eq!(MaskMode::parse_strict(" body "), Some(MaskMode::Body));
+
+        for bad in [
+            "full",
+            "face-body",
+            "face+body",
+            "arms-free",
+            "face-only",
+            "ALL",
+            "Body",
+            "Face",
+            "",
+            "invalid",
+        ] {
+            assert_eq!(MaskMode::parse_strict(bad), None, "should reject {bad:?}");
         }
     }
 }

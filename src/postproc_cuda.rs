@@ -5,8 +5,8 @@ use anyhow::Result;
 use zeroize::Zeroizing;
 
 use crate::anonymize::{
-    AnonymizeConfig, InputTensor, MODEL_SIZE, NUM_MASK_PROTOS, PROTO_SIZE, PoseDetection,
-    Postprocessor, RawFrame, SegCandidate, letterbox_geometry,
+    AnonymizeConfig, FrameDetections, InputTensor, MODEL_SIZE, MaskMode, NUM_MASK_PROTOS,
+    PROTO_SIZE, Postprocessor, RawFrame, letterbox_geometry,
 };
 
 mod ffi {
@@ -87,6 +87,7 @@ pub struct CudaPostprocessor {
     ctx: NonNull<ffi::CudaPostproc>,
     cand_buf: Vec<ffi::CudaSegCand>,
     pose_buf: Vec<ffi::CudaPoseBox>,
+    cpu_fallback: crate::postproc_simd::CpuSimdPostprocessor,
 }
 
 // SAFETY: CudaPostproc owns its own cudaStream_t and device buffers; access is exclusive via &mut self.
@@ -110,6 +111,7 @@ impl CudaPostprocessor {
             ctx,
             cand_buf: Vec::with_capacity(16),
             pose_buf: Vec::with_capacity(16),
+            cpu_fallback: crate::postproc_simd::CpuSimdPostprocessor::new(),
         })
     }
 }
@@ -186,14 +188,18 @@ impl Postprocessor for CudaPostprocessor {
     fn anonymize_inplace(
         &mut self,
         frame: &mut RawFrame,
-        seg_candidates: &[SegCandidate],
-        seg_protos: &[f32],
-        pose_detections: &[PoseDetection],
+        detections: &FrameDetections<'_>,
         tensor: &InputTensor,
         cfg: &AnonymizeConfig,
     ) -> Result<usize> {
-        if seg_candidates.is_empty() && pose_detections.is_empty() {
+        if detections.seg_candidates.is_empty() && detections.pose_detections.is_empty() {
             return Ok(0);
+        }
+
+        if cfg.mask_mode != MaskMode::All {
+            return self
+                .cpu_fallback
+                .anonymize_inplace(frame, detections, tensor, cfg);
         }
 
         let pixels = (frame.width as usize).saturating_mul(frame.height as usize);
@@ -203,26 +209,28 @@ impl Postprocessor for CudaPostprocessor {
         }
 
         let expected_protos = NUM_MASK_PROTOS * PROTO_SIZE * PROTO_SIZE;
-        let has_valid_protos = seg_protos.len() >= expected_protos;
+        let has_valid_protos = detections.seg_protos.len() >= expected_protos;
 
         self.cand_buf.clear();
         if has_valid_protos {
-            self.cand_buf.extend(seg_candidates.iter().map(|c| ffi::CudaSegCand {
-                x1: c.bbox.x1,
-                y1: c.bbox.y1,
-                x2: c.bbox.x2,
-                y2: c.bbox.y2,
-                coeffs: c.coeffs,
-            }));
+            self.cand_buf
+                .extend(detections.seg_candidates.iter().map(|c| ffi::CudaSegCand {
+                    x1: c.bbox.x1,
+                    y1: c.bbox.y1,
+                    x2: c.bbox.x2,
+                    y2: c.bbox.y2,
+                    coeffs: c.coeffs,
+                }));
         }
 
         self.pose_buf.clear();
-        self.pose_buf.extend(pose_detections.iter().map(|p| ffi::CudaPoseBox {
-            x1: p.bbox.x1,
-            y1: p.bbox.y1,
-            x2: p.bbox.x2,
-            y2: p.bbox.y2,
-        }));
+        self.pose_buf
+            .extend(detections.pose_detections.iter().map(|p| ffi::CudaPoseBox {
+                x1: p.bbox.x1,
+                y1: p.bbox.y1,
+                x2: p.bbox.x2,
+                y2: p.bbox.y2,
+            }));
 
         let cands_ptr = if self.cand_buf.is_empty() {
             std::ptr::null()
@@ -232,7 +240,7 @@ impl Postprocessor for CudaPostprocessor {
         let protos_ptr = if self.cand_buf.is_empty() {
             std::ptr::null()
         } else {
-            seg_protos.as_ptr()
+            detections.seg_protos.as_ptr()
         };
         let poses_ptr = if self.pose_buf.is_empty() {
             std::ptr::null()

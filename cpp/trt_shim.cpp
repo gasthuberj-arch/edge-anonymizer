@@ -25,6 +25,11 @@ constexpr size_t kSegBoxesElems = 1ULL * 116ULL * 8400ULL;
 constexpr size_t kSegProtosElems = 1ULL * 32ULL * 160ULL * 160ULL;
 constexpr size_t kPoseBoxesElems = 1ULL * 56ULL * 8400ULL;
 
+constexpr size_t kHandInputElems = 1ULL * 224ULL * 224ULL * 3ULL;
+constexpr size_t kHandInputBytes = kHandInputElems * sizeof(float);
+constexpr size_t kHandLandmarksElems = 63ULL;
+constexpr size_t kHandScalarElems = 1ULL;
+
 void write_err(char* err_buf, size_t err_buf_len, const std::string& msg) {
     if (!err_buf || err_buf_len == 0) {
         return;
@@ -236,8 +241,10 @@ struct TrtRunner {
     std::unique_ptr<nvinfer1::IRuntime> runtime;
     std::unique_ptr<nvinfer1::ICudaEngine> seg_engine;
     std::unique_ptr<nvinfer1::ICudaEngine> pose_engine;
+    std::unique_ptr<nvinfer1::ICudaEngine> hand_engine;
     std::unique_ptr<nvinfer1::IExecutionContext> seg_ctx;
     std::unique_ptr<nvinfer1::IExecutionContext> pose_ctx;
+    std::unique_ptr<nvinfer1::IExecutionContext> hand_ctx;
 
     cudaStream_t stream = nullptr;
     float* d_input = nullptr;
@@ -245,7 +252,42 @@ struct TrtRunner {
     float* d_seg_protos = nullptr;
     float* d_pose_boxes = nullptr;
 
+    bool has_hand = false;
+    float* d_hand_input = nullptr;
+    float* d_hand_landmarks = nullptr;
+    float* d_hand_presence = nullptr;
+    float* d_hand_handedness = nullptr;
+    float* d_hand_world = nullptr;
+
+    void release_hand_resources() {
+        has_hand = false;
+        hand_ctx.reset();
+        hand_engine.reset();
+        if (d_hand_input != nullptr) {
+            cudaMemset(d_hand_input, 0, kHandInputBytes);
+            cudaFree(d_hand_input);
+            d_hand_input = nullptr;
+        }
+        if (d_hand_landmarks != nullptr) {
+            cudaFree(d_hand_landmarks);
+            d_hand_landmarks = nullptr;
+        }
+        if (d_hand_presence != nullptr) {
+            cudaFree(d_hand_presence);
+            d_hand_presence = nullptr;
+        }
+        if (d_hand_handedness != nullptr) {
+            cudaFree(d_hand_handedness);
+            d_hand_handedness = nullptr;
+        }
+        if (d_hand_world != nullptr) {
+            cudaFree(d_hand_world);
+            d_hand_world = nullptr;
+        }
+    }
+
     ~TrtRunner() {
+        release_hand_resources();
         if (d_input != nullptr) {
             cudaMemset(d_input, 0, kInputBytes);
             cudaFree(d_input);
@@ -275,6 +317,7 @@ extern "C" {
 TrtRunner* trt_runner_create(
     const char* seg_onnx,
     const char* pose_onnx,
+    const char* hand_onnx,
     const char* cache_dir,
     int use_fp16,
     char* err_buf,
@@ -297,6 +340,7 @@ TrtRunner* trt_runner_create(
     const fs::path cache_root(cache_dir);
     const fs::path seg_engine_path = cache_root / ("yolov8n-seg-" + prec + ".engine");
     const fs::path pose_engine_path = cache_root / ("yolov8n-pose-" + prec + ".engine");
+    const fs::path hand_engine_path = cache_root / ("hand-landmarks-" + prec + ".engine");
 
     std::string err;
     if (!load_or_build_engine(
@@ -379,7 +423,84 @@ TrtRunner* trt_runner_create(
         return nullptr;
     }
 
+    // Optional 21-point hand landmark TensorRT engine; failure degrades gracefully to pose-only.
+    if (hand_onnx && hand_onnx[0] != '\0' && fs::exists(hand_onnx)) {
+        bool hand_ok = true;
+        std::string hand_err;
+
+        if (!load_or_build_engine(
+                runner->logger,
+                *runner->runtime,
+                fs::path(hand_onnx),
+                hand_engine_path,
+                fp16,
+                runner->hand_engine,
+                hand_err
+            )) {
+            hand_ok = false;
+        }
+
+        if (hand_ok) {
+            runner->hand_ctx.reset(runner->hand_engine->createExecutionContext());
+            if (!runner->hand_ctx) {
+                hand_err = "Failed to create hand TensorRT execution context";
+                hand_ok = false;
+            }
+        }
+
+        if (hand_ok &&
+            (!cuda_ok(cudaMalloc(reinterpret_cast<void**>(&runner->d_hand_input), kHandInputBytes), "cudaMalloc(d_hand_input)", hand_err) ||
+             !cuda_ok(cudaMalloc(reinterpret_cast<void**>(&runner->d_hand_landmarks), kHandLandmarksElems * sizeof(float)), "cudaMalloc(d_hand_landmarks)", hand_err) ||
+             !cuda_ok(cudaMalloc(reinterpret_cast<void**>(&runner->d_hand_presence), kHandScalarElems * sizeof(float)), "cudaMalloc(d_hand_presence)", hand_err) ||
+             !cuda_ok(cudaMalloc(reinterpret_cast<void**>(&runner->d_hand_handedness), kHandScalarElems * sizeof(float)), "cudaMalloc(d_hand_handedness)", hand_err) ||
+             !cuda_ok(cudaMalloc(reinterpret_cast<void**>(&runner->d_hand_world), kHandLandmarksElems * sizeof(float)), "cudaMalloc(d_hand_world)", hand_err))) {
+            hand_ok = false;
+        }
+
+        if (hand_ok) {
+            bool hand_in_ok = false, lm_ok = false, pres_ok = false, side_ok = false, world_ok = false;
+            const int32_t hand_nb = runner->hand_engine->getNbIOTensors();
+            for (int32_t i = 0; i < hand_nb; ++i) {
+                const char* name = runner->hand_engine->getIOTensorName(i);
+                const auto mode = runner->hand_engine->getTensorIOMode(name);
+                const size_t vol = dims_volume(runner->hand_engine->getTensorShape(name));
+                if (mode == nvinfer1::TensorIOMode::kINPUT && std::strcmp(name, "input_1") == 0 && vol == kHandInputElems) {
+                    hand_in_ok = runner->hand_ctx->setTensorAddress(name, runner->d_hand_input);
+                } else if (mode == nvinfer1::TensorIOMode::kOUTPUT && std::strcmp(name, "Identity") == 0 && vol == kHandLandmarksElems) {
+                    lm_ok = runner->hand_ctx->setTensorAddress(name, runner->d_hand_landmarks);
+                } else if (mode == nvinfer1::TensorIOMode::kOUTPUT && std::strcmp(name, "Identity_1") == 0 && vol == kHandScalarElems) {
+                    pres_ok = runner->hand_ctx->setTensorAddress(name, runner->d_hand_presence);
+                } else if (mode == nvinfer1::TensorIOMode::kOUTPUT && std::strcmp(name, "Identity_2") == 0 && vol == kHandScalarElems) {
+                    side_ok = runner->hand_ctx->setTensorAddress(name, runner->d_hand_handedness);
+                } else if (mode == nvinfer1::TensorIOMode::kOUTPUT && std::strcmp(name, "Identity_3") == 0 && vol == kHandLandmarksElems) {
+                    world_ok = runner->hand_ctx->setTensorAddress(name, runner->d_hand_world);
+                }
+            }
+            if (!hand_in_ok || !lm_ok || !pres_ok || !side_ok || !world_ok) {
+                hand_err = "Unexpected IO tensor names or shapes in hand_landmarks_detector engine";
+                hand_ok = false;
+            }
+        }
+
+        if (hand_ok) {
+            runner->has_hand = true;
+        } else {
+            std::fprintf(
+                stderr,
+                "[tensorrt] Warning: disabling optional 21-point hand model (%s): %s\n",
+                hand_onnx,
+                hand_err.c_str()
+            );
+            std::fflush(stderr);
+            runner->release_hand_resources();
+        }
+    }
+
     return runner.release();
+}
+
+int trt_runner_has_hand(const TrtRunner* runner) {
+    return (runner && runner->has_hand) ? 1 : 0;
 }
 
 int trt_runner_infer(
@@ -470,6 +591,88 @@ int trt_runner_infer(
             err
         ) ||
         !cuda_ok(cudaStreamSynchronize(runner->stream), "cudaStreamSynchronize", err)) {
+        write_err(err_buf, err_buf_len, err);
+        return -1;
+    }
+
+    return 0;
+}
+
+int trt_runner_infer_hand(
+    TrtRunner* runner,
+    const float* crop_nhwc,
+    float* landmarks_out,
+    float* presence_out,
+    char* err_buf,
+    size_t err_buf_len
+) {
+    if (!runner || !runner->has_hand || !crop_nhwc || !landmarks_out || !presence_out) {
+        write_err(err_buf, err_buf_len, "Invalid argument passed to trt_runner_infer_hand");
+        return -1;
+    }
+
+    std::string err;
+    if (!cuda_ok(
+            cudaMemcpyAsync(
+                runner->d_hand_input,
+                crop_nhwc,
+                kHandInputBytes,
+                cudaMemcpyHostToDevice,
+                runner->stream
+            ),
+            "cudaMemcpyAsync(hand H2D)",
+            err
+        )) {
+        cudaMemsetAsync(runner->d_hand_input, 0, kHandInputBytes, runner->stream);
+        cudaStreamSynchronize(runner->stream);
+        write_err(err_buf, err_buf_len, err);
+        return -1;
+    }
+
+    if (!runner->hand_ctx->enqueueV3(runner->stream)) {
+        write_err(err_buf, err_buf_len, "TensorRT hand enqueueV3 failed");
+        cudaMemsetAsync(runner->d_hand_input, 0, kHandInputBytes, runner->stream);
+        cudaStreamSynchronize(runner->stream);
+        return -1;
+    }
+
+    // Zero GPU hand crop input immediately after inference consumes it.
+    if (!cuda_ok(
+            cudaMemsetAsync(runner->d_hand_input, 0, kHandInputBytes, runner->stream),
+            "cudaMemsetAsync(d_hand_input=0)",
+            err
+        )) {
+        cudaMemsetAsync(runner->d_hand_input, 0, kHandInputBytes, runner->stream);
+        cudaStreamSynchronize(runner->stream);
+        write_err(err_buf, err_buf_len, err);
+        return -1;
+    }
+
+    if (!cuda_ok(
+            cudaMemcpyAsync(
+                landmarks_out,
+                runner->d_hand_landmarks,
+                kHandLandmarksElems * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                runner->stream
+            ),
+            "cudaMemcpyAsync(hand_landmarks)",
+            err
+        ) ||
+        !cuda_ok(
+            cudaMemcpyAsync(
+                presence_out,
+                runner->d_hand_presence,
+                kHandScalarElems * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                runner->stream
+            ),
+            "cudaMemcpyAsync(hand_presence)",
+            err
+        ) ||
+        !cuda_ok(cudaStreamSynchronize(runner->stream), "cudaStreamSynchronize(hand)", err)) {
+        cudaMemsetAsync(runner->d_hand_input, 0, kHandInputBytes, runner->stream);
+        cudaStreamSynchronize(runner->stream);
         write_err(err_buf, err_buf_len, err);
         return -1;
     }

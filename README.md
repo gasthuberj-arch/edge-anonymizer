@@ -34,7 +34,11 @@ nix build .#edge-anonymizer --no-link
 nix develop --command cargo test --release bench_1080p_high_mask_coverage -- --ignored --nocapture
 
 # Launch live side-by-side WebRTC + MQTT dashboard against an Orin NX host
+# (binds to 0.0.0.0 for localhost + LAN access by default; use --bind 127.0.0.1 to restrict to localhost)
 nix run .#dashboard -- --host <orin-tailscale-ip>
+
+# Or connect directly over the home LAN (also auto-selected when Tailscale is unreachable)
+nix run .#dashboard -- --host 192.168.178.72
 ```
 
 ### Native Jetson Orin NX Build (`aarch64-linux`)

@@ -2,6 +2,10 @@
 set -euo pipefail
 
 ORIN_TAILSCALE_IP="100.105.136.38"
+ORIN_LAN_IP="192.168.178.72"
+HOST_EXPLICIT=false
+BIND_ADDR="0.0.0.0"
+LAN_IP=""
 ORIN_SSH=""
 RTSP_URL=""
 MQTT_HOST=""
@@ -21,7 +25,9 @@ Usage: $0 [OPTIONS]
 Launch the live side-by-side edge-anonymizer demo dashboard (WebRTC video + 30 Hz MQTT telemetry).
 
 Options:
-  --host HOST             Target host for RTSP and MQTT (default: 100.105.136.38)
+  --host HOST             Target host for RTSP and MQTT (default: 100.105.136.38, fallback: 192.168.178.72)
+  --bind ADDR             Local bind address for HTTP, WebRTC, and HLS (default: 0.0.0.0)
+  --lan-ip IP             LAN IPv4 advertised in MediaMTX WebRTC ICE candidates (default: auto-detected when --bind 0.0.0.0)
   --orin [USER@HOST]      Tunnel RTSP (:8554) and MQTT (:1883) over SSH (default: johannes@192.168.178.72)
   --rtsp-url URL          Override source RTSP URL (default: rtsp://<host>:8554/anonymized)
   --mqtt-host HOST        Override MQTT broker host (default: <host>)
@@ -40,6 +46,15 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --host)
       ORIN_TAILSCALE_IP="$2"
+      HOST_EXPLICIT=true
+      shift 2
+      ;;
+    --bind)
+      BIND_ADDR="$2"
+      shift 2
+      ;;
+    --lan-ip)
+      LAN_IP="$2"
       shift 2
       ;;
     --orin)
@@ -115,6 +130,7 @@ resolve_bin() {
 
 MEDIAMTX_BIN="$(resolve_bin mediamtx mediamtx)"
 MOSQUITTO_SUB_BIN="$(resolve_bin mosquitto_sub mosquitto)"
+MOSQUITTO_PUB_BIN="$(resolve_bin mosquitto_pub mosquitto)"
 PYTHON_BIN="$(resolve_bin python3 python3)"
 
 TMP_DIR="$(mktemp -d -t edge-anon-dashboard.XXXXXX)"
@@ -132,6 +148,38 @@ cleanup() {
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT INT TERM
+
+tcp_reachable() {
+  local host="$1"
+  local port="$2"
+  "$PYTHON_BIN" - "$host" "$port" <<'PY'
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+try:
+    with socket.create_connection((host, port), timeout=0.8):
+        sys.exit(0)
+except OSError:
+    sys.exit(1)
+PY
+}
+
+detect_lan_ip() {
+  "$PYTHON_BIN" <<'PY'
+import socket
+for target in (("192.168.178.1", 80), ("1.1.1.1", 80)):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(target)
+        ip = s.getsockname()[0]
+        if ip and not ip.startswith("127.") and ip != "0.0.0.0":
+            print(ip)
+            break
+    except OSError:
+        pass
+    finally:
+        s.close()
+PY
+}
 
 if [[ -n "$ORIN_SSH" ]]; then
   echo "Opening SSH tunnel 127.0.0.1:${RTSP_TUNNEL_PORT},:${MQTT_PORT} -> ${ORIN_SSH}..."
@@ -159,6 +207,12 @@ if [[ -n "$ORIN_SSH" ]]; then
     MQTT_HOST="127.0.0.1"
   fi
 else
+  if [[ "$HOST_EXPLICIT" == "false" && ( -z "$RTSP_URL" || -z "$MQTT_HOST" ) ]]; then
+    if ! tcp_reachable "$ORIN_TAILSCALE_IP" "$MQTT_PORT" && tcp_reachable "$ORIN_LAN_IP" "$MQTT_PORT"; then
+      echo "Tailscale host ${ORIN_TAILSCALE_IP} unreachable; falling back to LAN host ${ORIN_LAN_IP}"
+      ORIN_TAILSCALE_IP="$ORIN_LAN_IP"
+    fi
+  fi
   if [[ -z "$RTSP_URL" ]]; then
     RTSP_URL="rtsp://${ORIN_TAILSCALE_IP}:8554/anonymized"
   fi
@@ -167,11 +221,30 @@ else
   fi
 fi
 
+if [[ "$BIND_ADDR" == "0.0.0.0" || "$BIND_ADDR" == "::" ]]; then
+  PROBE_HOST="127.0.0.1"
+  if [[ -z "$LAN_IP" ]]; then
+    LAN_IP="$(detect_lan_ip)"
+  fi
+  if [[ -n "$LAN_IP" && "$LAN_IP" != "127.0.0.1" ]]; then
+    WEBRTC_ADDITIONAL_HOSTS="'127.0.0.1', '${LAN_IP}'"
+  else
+    WEBRTC_ADDITIONAL_HOSTS="'127.0.0.1'"
+  fi
+else
+  PROBE_HOST="$BIND_ADDR"
+  if [[ -n "$LAN_IP" && "$LAN_IP" != "$BIND_ADDR" ]]; then
+    WEBRTC_ADDITIONAL_HOSTS="'${BIND_ADDR}', '${LAN_IP}'"
+  else
+    WEBRTC_ADDITIONAL_HOSTS="'${BIND_ADDR}'"
+  fi
+fi
+
 check_port_free() {
   local port="$1"
   local label="$2"
-  if bash -c "exec 3<>/dev/tcp/127.0.0.1/${port}" 2>/dev/null; then
-    echo "Error: port 127.0.0.1:${port} (${label}) is already in use." >&2
+  if bash -c "exec 3<>/dev/tcp/${PROBE_HOST}/${port}" 2>/dev/null; then
+    echo "Error: port ${PROBE_HOST}:${port} (${label}) is already in use." >&2
     exit 1
   fi
 }
@@ -185,12 +258,12 @@ rtsp: no
 rtmp: no
 srt: no
 hls: yes
-hlsAddress: 127.0.0.1:${HLS_PORT}
+hlsAddress: ${BIND_ADDR}:${HLS_PORT}
 hlsAllowOrigins: ['*']
 webrtc: yes
-webrtcAddress: 127.0.0.1:${WEBRTC_PORT}
+webrtcAddress: ${BIND_ADDR}:${WEBRTC_PORT}
 webrtcLocalUDPAddress: :${WEBRTC_UDP_PORT}
-webrtcAdditionalHosts: [127.0.0.1]
+webrtcAdditionalHosts: [${WEBRTC_ADDITIONAL_HOSTS}]
 webrtcAllowOrigins: ['*']
 paths:
   anonymized:
@@ -208,7 +281,7 @@ for _ in $(seq 80); do
     cat "$TMP_DIR/mediamtx.log" >&2
     exit 1
   fi
-  if bash -c "exec 3<>/dev/tcp/127.0.0.1/${WEBRTC_PORT}" 2>/dev/null; then
+  if bash -c "exec 3<>/dev/tcp/${PROBE_HOST}/${WEBRTC_PORT}" 2>/dev/null; then
     break
   fi
   sleep 0.15
@@ -222,6 +295,7 @@ if ! kill -0 "$MTX_PID" 2>/dev/null; then
 fi
 
 "$PYTHON_BIN" "${SCRIPT_DIR}/dashboard_server.py" \
+  --bind "$BIND_ADDR" \
   --port "$HTTP_PORT" \
   --mqtt-host "$MQTT_HOST" \
   --mqtt-port "$MQTT_PORT" \
@@ -229,7 +303,8 @@ fi
   --webrtc-port "$WEBRTC_PORT" \
   --hls-port "$HLS_PORT" \
   --html-file "${SCRIPT_DIR}/dashboard.html" \
-  --mosquitto-sub "$MOSQUITTO_SUB_BIN" >"$TMP_DIR/dashboard.log" 2>&1 &
+  --mosquitto-sub "$MOSQUITTO_SUB_BIN" \
+  --mosquitto-pub "$MOSQUITTO_PUB_BIN" >"$TMP_DIR/dashboard.log" 2>&1 &
 SRV_PID=$!
 
 for _ in $(seq 60); do
@@ -238,16 +313,21 @@ for _ in $(seq 60); do
     cat "$TMP_DIR/dashboard.log" >&2
     exit 1
   fi
-  if bash -c "exec 3<>/dev/tcp/127.0.0.1/${HTTP_PORT}" 2>/dev/null; then
+  if bash -c "exec 3<>/dev/tcp/${PROBE_HOST}/${HTTP_PORT}" 2>/dev/null; then
     break
   fi
   sleep 0.1
 done
 
-DASHBOARD_URL="http://127.0.0.1:${HTTP_PORT}/"
+DASHBOARD_URL="http://${PROBE_HOST}:${HTTP_PORT}/"
 echo "Live Demo Dashboard: ${DASHBOARD_URL}"
-echo "MediaMTX WebRTC:     http://127.0.0.1:${WEBRTC_PORT}/anonymized"
-echo "MediaMTX HLS:        http://127.0.0.1:${HLS_PORT}/anonymized"
+echo "MediaMTX WebRTC:     http://${PROBE_HOST}:${WEBRTC_PORT}/anonymized"
+echo "MediaMTX HLS:        http://${PROBE_HOST}:${HLS_PORT}/anonymized"
+if [[ ( "$BIND_ADDR" == "0.0.0.0" || "$BIND_ADDR" == "::" ) && -n "$LAN_IP" && "$LAN_IP" != "127.0.0.1" ]]; then
+  echo "LAN Demo Dashboard:  http://${LAN_IP}:${HTTP_PORT}/"
+  echo "LAN MediaMTX WebRTC: http://${LAN_IP}:${WEBRTC_PORT}/anonymized"
+  echo "LAN MediaMTX HLS:    http://${LAN_IP}:${HLS_PORT}/anonymized"
+fi
 
 if [[ "$OPEN_BROWSER" == "true" ]]; then
   if command -v firefox >/dev/null 2>&1; then

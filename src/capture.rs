@@ -42,6 +42,35 @@ impl CaptureHandle {
     pub fn stop(&self) {
         let _ = self.pipeline.set_state(gst::State::Null);
     }
+
+    /// Drain pending GStreamer bus messages and return an error description if
+    /// the capture pipeline reported an unrecoverable `Error` or `Eos` (for
+    /// example after a USB camera disconnect / `uvcvideo` URB failure).
+    pub fn poll_bus_failure(&self) -> Option<String> {
+        let bus = self.pipeline.bus()?;
+        while let Some(msg) = bus.pop() {
+            match msg.view() {
+                gst::MessageView::Error(err) => {
+                    let src = err
+                        .src()
+                        .map(|s| s.path_string().to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let debug = err.debug().map(|d| d.to_string()).unwrap_or_default();
+                    return Some(format!(
+                        "GStreamer capture error from {src}: {} (debug: {debug})",
+                        err.error()
+                    ));
+                }
+                gst::MessageView::Eos(_) => {
+                    return Some(
+                        "GStreamer capture pipeline reached EOS unexpectedly".to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        None
+    }
 }
 
 impl Drop for CaptureHandle {
@@ -259,5 +288,39 @@ mod tests {
         };
 
         assert!(wipe_sample_buffer(sample));
+    }
+
+    #[test]
+    fn poll_bus_failure_detects_error_message() {
+        let _ = gst::init();
+        let pipeline = gst::Pipeline::new();
+        let bus = pipeline.bus().expect("pipeline has a bus");
+        bus.set_flushing(false);
+        let msg = gst::message::Error::new(gst::CoreError::Failed, "usb disconnect");
+        assert!(bus.post(msg).is_ok());
+
+        let handle = CaptureHandle { pipeline };
+        let failure = handle
+            .poll_bus_failure()
+            .expect("expected bus error message");
+        assert!(failure.contains("usb disconnect"), "unexpected: {failure}");
+        assert!(handle.poll_bus_failure().is_none());
+    }
+
+    #[test]
+    fn poll_bus_failure_detects_eos_message() {
+        let _ = gst::init();
+        let pipeline = gst::Pipeline::new();
+        let bus = pipeline.bus().expect("pipeline has a bus");
+        bus.set_flushing(false);
+        let msg = gst::message::Eos::new();
+        assert!(bus.post(msg).is_ok());
+
+        let handle = CaptureHandle { pipeline };
+        let failure = handle
+            .poll_bus_failure()
+            .expect("expected bus EOS message");
+        assert!(failure.contains("EOS"), "unexpected: {failure}");
+        assert!(handle.poll_bus_failure().is_none());
     }
 }

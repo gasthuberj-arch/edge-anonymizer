@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import html
+import ipaddress
 import json
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -16,6 +18,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 
 class TelemetryBroker:
@@ -150,8 +153,60 @@ class TelemetryBroker:
                 time.sleep(1.0)
 
 
+_HOST_RE = re.compile(r"[A-Za-z0-9.-]{1,253}")
+
+
+def resolve_media_host(host_header: str | None, fallback: str = "127.0.0.1") -> str:
+    """Extract and sanitize the hostname from an HTTP Host header."""
+    if not host_header:
+        return fallback
+    try:
+        host = urlsplit(f"//{host_header.strip()}").hostname
+    except ValueError:
+        return fallback
+    if not host:
+        return fallback
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if _HOST_RE.fullmatch(host):
+            return host
+        return fallback
+    return f"[{ip}]" if ip.version == 6 else str(ip)
+
+
+_VALID_MASK_MODES = frozenset({"all", "body", "face"})
+
+
+def publish_control(
+    mosquitto_pub: str, host: str, port: int, topic: str, payload: dict[str, Any]
+) -> None:
+    """Publish a live control JSON update to `<topic>/control` via mosquitto_pub."""
+    control_topic = f"{topic.rstrip('/')}/control"
+    subprocess.run(
+        [
+            mosquitto_pub,
+            "-h",
+            host,
+            "-p",
+            str(port),
+            "-t",
+            control_topic,
+            "-m",
+            json.dumps(payload, separators=(",", ":")),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=3.0,
+    )
+
+
 def make_handler(
-    broker: TelemetryBroker, rendered_html: bytes
+    broker: TelemetryBroker,
+    html_template: str,
+    fallback_host: str,
+    mosquitto_pub: str,
 ) -> type[BaseHTTPRequestHandler]:
     class DashboardHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -159,25 +214,88 @@ def make_handler(
         def log_message(self, format: str, *args: Any) -> None:
             return
 
+        def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path != "/api/control":
+                self.send_response(HTTPStatus.NOT_FOUND)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
+                return
+            if length <= 0 or length > 4096:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid payload length"})
+                return
+
+            try:
+                raw_body = self.rfile.read(length)
+                data = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError, OSError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+                return
+
+            if not isinstance(data, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object"})
+                return
+
+            control_msg: dict[str, Any] = {}
+            if "mask_mode" in data:
+                mode = data["mask_mode"]
+                if not isinstance(mode, str) or mode not in _VALID_MASK_MODES:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid mask_mode"})
+                    return
+                control_msg["mask_mode"] = mode
+
+            if not control_msg:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST, {"error": "No valid control fields"}
+                )
+                return
+
+            try:
+                publish_control(
+                    mosquitto_pub, broker.host, broker.port, broker.topic, control_msg
+                )
+            except (subprocess.SubprocessError, OSError) as exc:
+                self._send_json(
+                    HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)}
+                )
+                return
+
+            self._send_json(HTTPStatus.OK, {"ok": True, **control_msg})
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
+                media_host = resolve_media_host(
+                    self.headers.get("Host"), fallback_host
+                )
+                body = html_template.replace("{{MEDIA_HOST}}", media_host).encode(
+                    "utf-8"
+                )
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(rendered_html)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(rendered_html)
-                return
-
-            if path == "/health":
-                body = json.dumps(broker.health()).encode("utf-8")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
+                return
+
+            if path == "/health":
+                self._send_json(HTTPStatus.OK, broker.health())
                 return
 
             if path == "/events":
@@ -218,6 +336,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Serve edge-anonymizer live side-by-side demo dashboard and SSE bridge."
     )
+    parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--mqtt-host", default="100.105.136.38")
     parser.add_argument("--mqtt-port", type=int, default=1883)
@@ -229,19 +348,20 @@ def parse_args() -> argparse.Namespace:
         default=str(Path(__file__).resolve().with_name("dashboard.html")),
     )
     parser.add_argument("--mosquitto-sub", default="mosquitto_sub")
+    parser.add_argument("--mosquitto-pub", default="mosquitto_pub")
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     template = Path(args.html_file).read_text(encoding="utf-8")
-    rendered = (
+    rendered_template = (
         template.replace("{{WEBRTC_PORT}}", str(args.webrtc_port))
         .replace("{{HLS_PORT}}", str(args.hls_port))
         .replace("{{MQTT_HOST}}", html.escape(args.mqtt_host, quote=True))
         .replace("{{MQTT_PORT}}", str(args.mqtt_port))
         .replace("{{MQTT_TOPIC}}", html.escape(args.mqtt_topic, quote=True))
-    ).encode("utf-8")
+    )
 
     broker = TelemetryBroker(
         mosquitto_sub=args.mosquitto_sub,
@@ -255,8 +375,10 @@ def main() -> int:
         allow_reuse_address = True
         daemon_threads = True
 
+    fallback_host = "127.0.0.1" if args.bind in ("0.0.0.0", "::", "") else args.bind
     server = ReusableThreadingHTTPServer(
-        ("127.0.0.1", args.port), make_handler(broker, rendered)
+        (args.bind, args.port),
+        make_handler(broker, rendered_template, fallback_host, args.mosquitto_pub),
     )
 
     def shutdown_handler(_signum: int, _frame: Any) -> None:
